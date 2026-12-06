@@ -1,0 +1,18 @@
+flowchart TD
+    Student[Абитуриент] --> Browser[Браузер: HTML / CSS / JavaScript]
+    Center[Представитель центра] --> Browser
+    Admin[Администратор] --> Browser
+    Browser -->|HTTPS| Nginx[Nginx]
+    subgraph Platform[Платформа Багыт]
+        Nginx -->|Статика| Frontend[Frontend]
+        Nginx -->|JSON API /api/v1| Web[Django + DRF / Gunicorn]
+        Web -->|ORM и транзакции| DB[(PostgreSQL)]
+        Web -->|Пробуждение после commit| Redis[(Redis)]
+        Redis --> Worker[Celery worker]
+        Beat[Celery beat: один экземпляр] --> Redis
+        Worker -->|Outbox, операции, сверка| DB
+    end
+    Worker -->|Адаптер| Gateway[Freedom Pay]
+    Gateway -->|Подписанный callback| Nginx
+    Worker --> Mail[Email / SMS]
+    DB --> Backup[Шифрованные резервные копии вне сервера]

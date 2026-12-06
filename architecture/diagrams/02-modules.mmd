@@ -1,0 +1,25 @@
+flowchart TD
+    Client[Браузер] --> API[HTTP API: views, serializers, permissions]
+    API --> Read[Selectors: чтение и фильтрация по владельцу]
+    API --> Flow[Workflows: координация команд и транзакции]
+    Flow --> Accounts[accounts: пользователи и роли]
+    Flow --> Catalog[catalog: центры, курсы, потоки]
+    Flow --> Applications[applications: заявки и резервы]
+    Flow --> Payments[payments: операции провайдера]
+    Flow --> Trials[trials: пробные тесты]
+    Flow --> Reviews[reviews: отзывы и рейтинг]
+    API --> Moderation[moderation: команды администратора]
+    Moderation --> Flow
+    Flow --> Audit[audit: журнал]
+    Flow --> Outbox[notifications: outbox и уведомления]
+    Accounts --> DB[(PostgreSQL: модели владельцев)]
+    Catalog --> DB
+    Applications --> DB
+    Payments --> DB
+    Trials --> DB
+    Reviews --> DB
+    Audit --> DB
+    Outbox --> DB
+    Read --> DB
+    DB --> Worker[Worker: обработка outbox]
+    Worker --> Adapters[Адаптеры Freedom Pay / Email / SMS]

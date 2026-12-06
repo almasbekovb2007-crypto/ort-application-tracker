@@ -1,0 +1,56 @@
+name: ortcourses
+services:
+  db:
+    image: postgres:17-alpine@sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ortCourses}
+      POSTGRES_USER: ${POSTGRES_USER:-ort_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Сначала выполните scripts/setup.ps1}
+    ports:
+      - "127.0.0.1:${DB_PORT:-5445}:5432"
+    volumes:
+      - ort_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  web:
+    build: ./backend
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ortCourses}
+      POSTGRES_USER: ${POSTGRES_USER:-ort_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_HOST: db
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Сначала выполните scripts/setup.ps1}
+      ALLOWED_HOSTS: localhost,127.0.0.1,web
+      CSRF_TRUSTED_ORIGINS: http://localhost:${APP_PORT:-8088},http://127.0.0.1:${APP_PORT:-8088}
+      SEED_EXAMPLES: ${SEED_EXAMPLES:-1}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@bagyt.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Сначала выполните scripts/setup.ps1}
+      STUDENT_PASSWORD: ${STUDENT_PASSWORD}
+      CENTER_PASSWORD: ${CENTER_PASSWORD}
+      COOKIE_SECURE: "0"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/')"]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 12
+  site:
+    build:
+      context: .
+      dockerfile: infra/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${APP_PORT:-8088}:80"
+    depends_on:
+      web:
+        condition: service_healthy
+volumes:
+  ort_data:

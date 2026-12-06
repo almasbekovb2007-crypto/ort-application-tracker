@@ -1,0 +1,77 @@
+erDiagram
+    ROLES ||--o{ USERS : role_id
+    USERS ||--o{ CENTERS : owner_id
+    CITIES ||--o{ CENTERS : city_id
+    CENTERS ||--o{ TEACHERS : center_id
+    CENTERS ||--o{ COURSES : center_id
+    CATEGORIES ||--o{ COURSES : category_id
+    COURSES ||--o{ COHORTS : course_id
+    CENTERS ||--o{ COHORTS : center_id
+    TEACHERS |o--o{ COHORTS : teacher_id
+    LANGUAGES ||--o{ COHORTS : language_id
+    COHORTS ||--o{ SCHEDULES : cohort_id
+    COHORTS ||--o{ DISCOUNTS : cohort_id
+    USERS ||--o{ APPLICATIONS : student_id
+    COHORTS ||--o{ APPLICATIONS : cohort_id
+    APPLICATIONS ||--o| PAYMENTS : application_id_unique
+    APPLICATIONS ||--o| REVIEWS : application_id_unique
+    CENTERS ||--o{ TRIAL_TESTS : center_id
+    TRIAL_TESTS ||--o{ TRIAL_REGISTRATIONS : trial_test_id
+    USERS ||--o{ TRIAL_REGISTRATIONS : student_id
+    USERS |o--o{ AUDIT_LOGS : user_id
+    USERS ||--o| STUDENT_PROFILES_NEW : user_id_unique
+    CITIES ||--o{ STUDENT_PROFILES_NEW : city_id
+    APPLICATIONS ||--o| SEAT_RESERVATIONS_NEW : application_id_unique
+    COHORTS ||--o{ SEAT_RESERVATIONS_NEW : cohort_id
+    PAYMENTS ||--o{ PAYMENT_OPERATIONS_NEW : payment_id
+    PAYMENTS ||--o{ PAYMENT_EVENTS_NEW : payment_id
+    USERS ||--o{ NOTIFICATIONS_NEW : user_id
+    OUTBOX_EVENTS_NEW ||--o{ NOTIFICATION_DELIVERIES_NEW : event_id
+    USERS ||--o{ NOTIFICATION_DELIVERIES_NEW : recipient_id
+    STUDENT_PROFILES_NEW {
+        int user_id PK,FK
+        string school_name
+        int city_id FK
+    }
+    SEAT_RESERVATIONS_NEW {
+        bigint id PK
+        int application_id FK,UK
+        int cohort_id FK
+        string state
+        datetime expires_at
+    }
+    PAYMENT_OPERATIONS_NEW {
+        uuid id PK
+        int payment_id FK
+        string kind
+        string idempotency_key UK
+        string state
+        datetime lease_until
+    }
+    PAYMENT_EVENTS_NEW {
+        uuid id PK
+        int payment_id FK
+        string provider
+        string event_key
+        datetime processed_at
+    }
+    OUTBOX_EVENTS_NEW {
+        uuid id PK
+        string event_type
+        string aggregate_id
+        string state
+        datetime next_attempt_at
+    }
+    NOTIFICATIONS_NEW {
+        bigint id PK
+        int user_id FK
+        string type
+        boolean is_read
+    }
+    NOTIFICATION_DELIVERIES_NEW {
+        uuid id PK
+        uuid event_id FK
+        int recipient_id FK
+        string channel
+        string state
+    }

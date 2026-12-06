@@ -1,0 +1,53 @@
+sequenceDiagram
+    autonumber
+    actor Student as Абитуриент
+    participant UI as Frontend
+    participant API as Django workflow
+    participant DB as PostgreSQL
+    participant Worker as Celery worker
+    participant Pay as Платёжный провайдер
+    actor Center as Учебный центр
+    Student->>UI: Выбрать поток и подать заявку
+    UI->>API: POST applications + CSRF + Idempotency-Key
+    API->>DB: BEGIN; lock cohort; проверить цену и места
+    API->>DB: Заявка + snapshot + резерв + audit + outbox
+    API->>DB: COMMIT
+    API-->>UI: 201 pending + срок предварительного резерва
+    alt Взнос больше нуля
+        UI->>API: POST application payments + ключ операции
+        API->>DB: Зафиксировать payment + operation + outbox
+        API-->>UI: 202 preparing
+        Worker->>DB: Забрать операцию, установить lease
+        Worker->>Pay: Создать checkout вне DB-транзакции
+        Pay-->>Worker: Reference + checkout URL
+        Worker->>DB: Сохранить checkout
+        UI->>API: GET payment
+        API-->>UI: Разрешённый checkout URL
+        UI-->>Student: Перейти на форму провайдера
+        Student->>Pay: Выполнить оплату на стороне провайдера
+        Pay->>API: Подписанный callback
+        API->>DB: Сохранить уникальное проверенное событие
+        API-->>Pay: Подтверждение приёма по протоколу
+        Worker->>DB: BEGIN; lock cohort, application, reservation, payment
+        alt Резерв действителен или место можно выделить заново
+            Worker->>DB: Подтвердить payment и reservation + outbox; COMMIT
+        else Поздний callback, мест нет
+            Worker->>DB: Финансовое исключение + компенсационная операция; COMMIT
+            Note over Worker,Pay: Статус возврата меняется только по подтверждению провайдера
+        end
+    else Взнос равен нулю
+        Note over API,DB: Резерв confirmed сразу при создании заявки
+    end
+    Center->>API: POST center applications accept
+    API->>DB: BEGIN; тот же порядок блокировок; проверить резерв и взнос
+    alt Действующая заявка, резерв и условие взноса соблюдены
+        API->>DB: pending → accepted; confirmed → consumed; audit + outbox
+        API->>DB: COMMIT
+        API-->>Center: Решение сохранено
+        Worker->>DB: Прочитать outbox
+        Worker-->>Student: Уведомить о принятии
+    else Заявка недоступна или финансовое исключение
+        API->>DB: ROLLBACK
+        API-->>Center: 409 state_conflict / payment_unresolved
+    end
+    Note over UI,Pay: Redirect браузера сам по себе не подтверждает успешную оплату

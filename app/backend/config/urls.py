@@ -1,0 +1,33 @@
+from django.urls import path
+from core import views
+
+urlpatterns = [
+    path('api/v1/health/', views.health),
+    path('api/v1/auth/csrf/', views.csrf),
+    path('api/v1/auth/login/', views.auth_login),
+    path('api/v1/auth/register/', views.auth_register),
+    path('api/v1/auth/logout/', views.auth_logout),
+    path('api/v1/auth/password/', views.change_password),
+    path('api/v1/bootstrap/', views.bootstrap),
+    path('api/v1/me/', views.me),
+    path('api/v1/dictionary/', views.dictionary),
+    path('api/v1/applications/', views.applications),
+    path('api/v1/applications/<int:pk>/cancel/', views.application_cancel),
+    path('api/v1/applications/<int:pk>/review/', views.review_create),
+    path('api/v1/center/applications/<int:pk>/<str:decision>/', views.application_decide),
+    path('api/v1/center/teachers/', views.teacher_create),
+    path('api/v1/center/teachers/<int:pk>/', views.teacher_edit),
+    path('api/v1/center/courses/', views.course_create),
+    path('api/v1/center/courses/<int:pk>/', views.course_edit),
+    path('api/v1/center/courses/<int:course_id>/cohorts/', views.cohort_save),
+    path('api/v1/center/cohorts/<int:pk>/', views.cohort_save),
+    path('api/v1/center/cohorts/<int:pk>/<str:action>/', views.cohort_toggle),
+    path('api/v1/center/trial-tests/', views.trial_create),
+    path('api/v1/trial-tests/<int:pk>/registrations/', views.trial_register),
+    path('api/v1/trial-registrations/<int:pk>/cancel/', views.trial_cancel),
+    path('api/v1/admin/<str:kind>/<int:pk>/<str:decision>/', views.moderate),
+    path('api/v1/users/<int:pk>/<str:action>/', views.block_user),
+    path('api/v1/admin/categories/', views.categories),
+    path('api/v1/admin/categories/<int:pk>/', views.categories),
+    path('api/v1/notifications/<int:pk>/read/', views.notification_read),
+]

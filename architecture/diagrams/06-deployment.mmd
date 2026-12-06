@@ -1,0 +1,18 @@
+flowchart TB
+    Client[Браузер пользователя] -->|HTTPS 443| Nginx
+    Provider[Freedom Pay] -->|Проверяемый callback| Nginx
+    subgraph Host[Первый сервер: Linux или Linux VM на Windows Server]
+        Nginx[Nginx] -->|Раздача файлов| Static[Frontend static]
+        Nginx -->|Внутренняя сеть| Web[Gunicorn + Django API]
+        Web --> Postgres[(PostgreSQL + отдельный volume)]
+        Web --> Redis[(Redis: broker)]
+        Beat[Один Celery beat] --> Redis
+        Redis --> Worker[Celery worker]
+        Worker --> Postgres
+        Worker -->|Адаптер| Provider
+        Worker --> Delivery[Email / SMS provider]
+        Web --> Logs[Логи и метрики]
+        Worker --> Logs
+    end
+    Postgres --> Backup[Зашифрованные backup вне сервера]
+    Monitor[Мониторинг] -->|Readiness / метрики| Web

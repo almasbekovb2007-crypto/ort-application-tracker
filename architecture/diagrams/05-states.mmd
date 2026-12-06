@@ -1,0 +1,28 @@
+stateDiagram-v2
+    state "Заявка" as Application {
+        [*] --> pending
+        pending --> accepted: Центр принял; резерв и взнос проверены
+        pending --> rejected: Центр отклонил
+        pending --> cancelled: Абитуриент отменил
+        accepted --> cancelled: Допустимая отмена
+        cancelled --> pending: Повтор после проверки финансов
+    }
+    state "Резерв места: предлагаемая модель" as Reservation {
+        [*] --> provisional: Требуется взнос
+        [*] --> confirmed: Нулевой взнос
+        provisional --> confirmed: Подтверждённый результат провайдера
+        provisional --> expired: Истёк срок оплаты
+        expired --> confirmed: Поздняя оплата; свободное место выделено атомарно
+        provisional --> released: Отмена или отказ
+        confirmed --> consumed: Заявка принята
+        confirmed --> released: Допустимая отмена или отказ
+        consumed --> released: Отмена зачисления
+    }
+    state "Платёж: условная модель при поддержке провайдера" as Payment {
+        [*] --> payment_pending
+        payment_pending --> held: Подтверждённое удержание
+        payment_pending --> failed: Подтверждённый отказ
+        held --> paid_out: Подтверждённый расчёт с центром
+        held --> refunded: Подтверждённый возврат
+        paid_out --> refunded: Только если поддерживается договором
+    }
