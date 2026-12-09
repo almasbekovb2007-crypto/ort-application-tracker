@@ -32,6 +32,25 @@ class LoginSerializer(serializers.Serializer):
     password = serializers.CharField(max_length=128, trim_whitespace=False)
 
 
+class EmailCodeSerializer(serializers.Serializer):
+    email = serializers.EmailField(max_length=254)
+    code = serializers.RegexField(r'^\d{6}$', error_messages={'invalid': 'Введите шестизначный код из письма.'})
+
+
+class PasswordResetSerializer(EmailCodeSerializer):
+    password = serializers.CharField(write_only=True, max_length=128, trim_whitespace=False)
+    password2 = serializers.CharField(write_only=True, max_length=128, trim_whitespace=False)
+
+    def validate(self, data):
+        if data['password'] != data['password2']:
+            raise serializers.ValidationError({'password2': ['Пароли не совпадают.']})
+        user = User.objects.filter(email__iexact=data['email']).first()
+        if user:
+            try: password_validation.validate_password(data['password'], user)
+            except DjangoValidationError as error: raise serializers.ValidationError({'password': error.messages})
+        return data
+
+
 class ProfileSerializer(ContactSerializer):
     email = serializers.EmailField()
     city = serializers.CharField(max_length=100)

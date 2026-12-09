@@ -55,6 +55,7 @@ class User(AbstractBaseUser):
     password = models.CharField(max_length=128, db_column='password_hash')
     role = models.ForeignKey(Role, on_delete=models.PROTECT)
     is_blocked = models.BooleanField(default=False)
+    email_verified = models.BooleanField(default=True)
     is_staff = models.BooleanField(default=False)
     is_superuser = models.BooleanField(default=False)
     city = models.ForeignKey(City, null=True, blank=True, on_delete=models.SET_NULL)
@@ -256,3 +257,16 @@ class Notification(models.Model):
     class Meta:
         db_table = 'notifications'
         ordering = ['-created_at']
+
+
+class EmailCode(models.Model):
+    PURPOSES = [('verify', 'Подтверждение почты'), ('reset', 'Сброс пароля')]
+    email = models.EmailField(db_index=True)
+    purpose = models.CharField(max_length=10, choices=PURPOSES)
+    code_hash = models.CharField(max_length=128)
+    payload = models.JSONField(default=dict)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(default=timezone.now)
+    class Meta:
+        db_table = 'email_codes'
+        indexes = [models.Index(fields=['email', 'purpose', 'created_at'])]

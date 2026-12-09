@@ -9,7 +9,7 @@
   let favorites = [];
   try { favorites = JSON.parse(localStorage.getItem('bagyt-favorites') || '[]'); } catch {}
   let db = { centers: [], courses: [], teachers: [], users: [], applications: [], trials: [], trialRegistrations: [], reviews: [], categories: [], logs: [], favorites, notifications: [] };
-  let session = null, storageAvailable = true, compare = [], selectedCohort = null, toastTimer, afterLogin = null;
+  let session = null, storageAvailable = true, compare = [], selectedCohort = null, toastTimer, emailCodeTimer = null, afterLogin = null, authRole = 'student';
   let current = { path: '/', params: new URLSearchParams() };
   let refreshTicket = 0;
   async function api(route, method = 'GET', body) {
@@ -60,7 +60,28 @@
     const element = $('#toast'); element.textContent = message; element.classList.add('visible');
     clearTimeout(toastTimer); toastTimer = setTimeout(() => element.classList.remove('visible'), 5000);
   }
+  function clearEmailCodeTimer() {
+    if (emailCodeTimer !== null) clearInterval(emailCodeTimer);
+    emailCodeTimer = null;
+  }
+  function startEmailCodeTimer() {
+    const countdown = $('.code-countdown');
+    if (!countdown) return;
+    const expiresAt = Date.now() + 10 * 60 * 1000;
+    const update = () => {
+      const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+      if (!remaining) {
+        countdown.textContent = 'Срок действия кода истёк. Запросите новый код.';
+        clearEmailCodeTimer();
+        return;
+      }
+      countdown.textContent = `Код действует ещё ${String(Math.floor(remaining / 60)).padStart(2, '0')}:${String(remaining % 60).padStart(2, '0')}`;
+    };
+    update();
+    emailCodeTimer = setInterval(update, 1000);
+  }
   function openModal(html, wide = false) {
+    clearEmailCodeTimer();
     const modal = $('#modal'); modal.classList.toggle('wide', wide); $('#modal-content').innerHTML = html;
     if (!modal.open) modal.showModal();
     modal.scrollTop = 0;
@@ -254,9 +275,20 @@
 
 
   function authModal(role = 'student', register = false) {
+    authRole = role;
     const callback = afterLogin;
-    openModal(`<span class="eyebrow">ТВОЙ КУРС НАЧИНАЕТСЯ ЗДЕСЬ</span><h2 id="modal-title">${register ? 'Создать аккаунт' : 'Войти в аккаунт'}</h2><p>${register ? 'Выберите роль и заполните данные. Новый центр проходит проверку администратора.' : 'Введите почту и пароль. Кабинет откроется в соответствии с вашей ролью.'}</p><form id="auth-form" data-register="${register}">${register ? `<fieldset class="role-picker"><legend>Я регистрируюсь как</legend><label><input type="radio" name="role" value="student" ${role !== 'center' ? 'checked' : ''}>Абитуриент</label><label><input type="radio" name="role" value="center" ${role === 'center' ? 'checked' : ''}>Учебный центр</label></fieldset><label>Имя и фамилия / название центра<input name="name" autocomplete="name" required maxlength="150"></label><label>Телефон<input name="phone" type="tel" autocomplete="tel" required pattern="[+0-9 ()-]{9,20}" placeholder="+996 555 123 456"></label>` : ''}<label>Электронная почта<input name="email" type="email" autocomplete="email" required maxlength="254" placeholder="name@example.com"></label><label>Пароль<input name="password" type="password" autocomplete="${register ? 'new-password' : 'current-password'}" required ${register ? 'minlength="10"' : ''} maxlength="128"></label>${register ? '<label>Повторите пароль<input name="password2" type="password" autocomplete="new-password" minlength="10" maxlength="128" required></label><p class="filter-caption">Пароль — не менее 10 символов. Не используйте распространённые слова и свою почту.</p>' : ''}<div class="form-error" role="alert"></div><button class="btn btn-green btn-wide" type="submit">${register ? 'Зарегистрироваться' : 'Войти'}</button></form><div class="text-center spacer-top"><button class="text-link" data-action="auth-mode" data-register="${!register}" data-role="${role}">${register ? 'Уже есть аккаунт? Войти' : 'Нет аккаунта? Зарегистрироваться'}</button></div>`);
+    openModal(`<span class="eyebrow">ТВОЙ КУРС НАЧИНАЕТСЯ ЗДЕСЬ</span><h2 id="modal-title">${register ? 'Создать аккаунт' : 'Войти в аккаунт'}</h2><p>${register ? 'Выберите роль и заполните данные. Новый центр проходит проверку администратора.' : 'Введите почту и пароль. Кабинет откроется в соответствии с вашей ролью.'}</p><form id="auth-form" data-register="${register}">${register ? `<fieldset class="role-picker"><legend>Я регистрируюсь как</legend><label><input type="radio" name="role" value="student" ${role !== 'center' ? 'checked' : ''}>Абитуриент</label><label><input type="radio" name="role" value="center" ${role === 'center' ? 'checked' : ''}>Учебный центр</label></fieldset><label>Имя и фамилия / название центра<input name="name" autocomplete="name" required maxlength="150"></label><label>Телефон<input name="phone" type="tel" autocomplete="tel" required pattern="[+0-9 ()-]{9,20}" placeholder="+996 555 123 456"></label>` : ''}<label>Электронная почта<input name="email" type="email" autocomplete="email" required maxlength="254" placeholder="name@example.com"></label><label>Пароль<input name="password" type="password" autocomplete="${register ? 'new-password' : 'current-password'}" required ${register ? 'minlength="10"' : ''} maxlength="128"></label>${register ? '<label>Повторите пароль<input name="password2" type="password" autocomplete="new-password" minlength="10" maxlength="128" required></label><p class="filter-caption">Пароль — не менее 10 символов. Не используйте распространённые слова и свою почту.</p>' : '<button type="button" class="text-link auth-forgot" data-action="forgot-password">Забыли пароль?</button>'}<div class="form-error" role="alert"></div><button class="btn btn-green btn-wide" type="submit">${register ? 'Зарегистрироваться' : 'Войти'}</button></form><div class="text-center spacer-top"><button class="text-link" data-action="auth-mode" data-register="${!register}" data-role="${role}">${register ? 'Уже есть аккаунт? Войти' : 'Нет аккаунта? Зарегистрироваться'}</button></div>`);
     afterLogin = callback;
+  }
+
+  function emailCodeModal(email, purpose, message) {
+    const verify = purpose === 'verify';
+    openModal(`<span class="eyebrow">ВАШ СЛЕДУЮЩИЙ ШАГ К ОРТ</span><h2 id="modal-title">${verify ? 'Подтвердите почту' : 'Восстановление пароля'}</h2><p>${message}<br><strong>${escape(email)}</strong></p><form id="email-code-form" data-purpose="${purpose}"><input type="hidden" name="email" value="${escape(email)}"><label>Код из письма<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required placeholder="123456"></label><p class="filter-caption code-countdown" role="status" aria-live="polite"></p>${verify ? '<label>Пароль, указанный при регистрации<input name="password" id="verification-password" type="password" autocomplete="new-password" required></label>' : ''}<div class="form-error" role="alert"></div><button class="btn btn-green btn-wide" type="submit">${verify ? 'Подтвердить почту' : 'Продолжить'}</button></form><div class="text-center spacer-top"><button class="text-link" data-action="${verify ? 'resend-verification' : 'forgot-password'}" data-email="${escape(email)}">${verify ? 'Отправить код ещё раз' : 'Отправить код повторно'}</button></div>`);
+    startEmailCodeTimer();
+  }
+
+  function resetPasswordModal(email, code) {
+    openModal(`<span class="eyebrow">ВАШ АККАУНТ БАГЫТ</span><h2 id="modal-title">Новый пароль</h2><p>Код принят. Придумайте новый пароль и повторите его ниже.</p><form id="reset-password-form"><input type="hidden" name="email" value="${escape(email)}"><input type="hidden" name="code" value="${escape(code)}"><label>Новый пароль<input name="password" type="password" autocomplete="new-password" minlength="10" maxlength="128" required></label><label>Повторите новый пароль<input name="password2" type="password" autocomplete="new-password" minlength="10" maxlength="128" required></label><p class="filter-caption">Не менее 10 символов. Не используйте распространённые слова и свою почту.</p><div class="form-error" role="alert"></div><button class="btn btn-green btn-wide" type="submit">Сохранить новый пароль</button></form>`);
   }
 
 
@@ -361,6 +393,12 @@
         else { afterLogin=null; authModal(role); }
       }
       else if (action === 'auth-mode') authModal(role,element.dataset.register === 'true');
+      else if (action === 'forgot-password') {
+        const email=element.dataset.email || $('#auth-form [name="email"]')?.value.trim();
+        if(!email){const box=$('#auth-form .form-error');if(box)box.textContent='Сначала укажите электронную почту.';else toast('Сначала укажите электронную почту.');}
+        else{await api('auth/password-reset/request/','POST',{email});emailCodeModal(email,'reset','Если для этой почты есть активный аккаунт, мы отправили код на адрес');}
+      }
+      else if (action === 'resend-verification') { closeModal();authModal(authRole,true);$('#auth-form [name="email"]').value=element.dataset.email || '';toast('Повторите регистрацию с теми же данными, чтобы получить новый код.'); }
       else if (action === 'logout') { await api('auth/logout/','POST',{}); await refresh(); navigate('/'); toast('Вы вышли из аккаунта.'); }
       else if (action === 'favorites') navigate('/catalog?favorites=1');
       else if (action === 'favorite') { const n=Number(id); db.favorites=db.favorites.includes(n)?db.favorites.filter(v=>v!==n):[...db.favorites,n]; persist(); const scroll=scrollY; render(); scrollTo(0,scroll); toast(db.favorites.includes(n)?'Курс сохранён.':'Курс удалён из избранного.'); }
@@ -432,8 +470,19 @@
       if(form.id==='catalog-search'){location.hash=queryURL({...Object.fromEntries(current.params),query:values.query});return;}
       if(form.id==='auth-form'){
         const callback=afterLogin;afterLogin=null;
-        await api(form.dataset.register==='true'?'auth/register/':'auth/login/','POST',values);closeModal();await refresh();
+        const result=await api(form.dataset.register==='true'?'auth/register/':'auth/login/','POST',values);
+        if(result.verification_required){emailCodeModal(result.email,'verify','Мы отправили шестизначный код подтверждения на адрес');return;}
+        closeModal();await refresh();
         if(callback&&session.role==='student')callback();else navigate('/dashboard/'+session.role+'/'+(form.dataset.register==='true'&&session.role==='center'?'profile':'overview'));
+      }
+      else if(form.id==='email-code-form'){
+        const purpose=form.dataset.purpose;
+        if(purpose==='verify'){await api('auth/verify-email/','POST',values);closeModal();await refresh();navigate('/dashboard/'+session.role+(session.role==='center'?'/profile':'/overview'));toast('Почта подтверждена. Добро пожаловать в Багыт!');}
+        else{await api('auth/password-reset/verify-code/','POST',{email:values.email,code:values.code});resetPasswordModal(values.email,values.code);}
+      }
+      else if(form.id==='reset-password-form'){
+        if(values.password!==values.password2)throw new Error('Пароли не совпадают. Проверьте повторный ввод.');
+        await api('auth/password-reset/','POST',values);authModal(authRole,false);toast('Пароль изменён. Теперь войдите с новым паролем.');
       }
       else if(form.id==='booking-form'){
         const result=await mutate('applications/','POST',{...values,cohort_id:Number(id)});const a=db.applications.find(a=>a.id===result.id);successModal(a);
@@ -469,15 +518,21 @@
   function registrationIsOpen() {
     return $('#modal').open && Boolean($('#auth-form[data-register="true"]'));
   }
+  let modalPointerStartedInside = false;
+  $('#modal').addEventListener('pointerdown', event => {
+    modalPointerStartedInside = event.target !== $('#modal');
+  });
   $('#modal').addEventListener('click', event => {
-    if (event.target !== $('#modal') || registrationIsOpen()) return;
+    const startedInside = modalPointerStartedInside;
+    modalPointerStartedInside = false;
+    if (event.target !== $('#modal') || startedInside || registrationIsOpen() || event.detail === 0) return;
     const rect = $('#modal').getBoundingClientRect();
     if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) closeModal();
   });
   $('#modal').addEventListener('cancel', event => {
     if (registrationIsOpen()) event.preventDefault();
   });
-  $('#modal').addEventListener('close',()=>{afterLogin=null;});
+  $('#modal').addEventListener('close',()=>{clearEmailCodeTimer();afterLogin=null;});
   window.addEventListener('hashchange', async () => {
     if (!registrationIsOpen()) closeModal();
     try {

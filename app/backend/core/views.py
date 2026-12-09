@@ -1,5 +1,8 @@
 from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
 from django.contrib.auth.password_validation import validate_password
+from django.contrib.auth.hashers import check_password, make_password
+from django.conf import settings
+from django.core.mail import send_mail
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connection, transaction, IntegrityError
 from django.db.models import Q
@@ -7,6 +10,8 @@ from django.http import JsonResponse
 from django.middleware.csrf import get_token
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from datetime import timedelta
+import secrets
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
 from rest_framework.decorators import api_view, authentication_classes, permission_classes, throttle_classes
 from rest_framework.authentication import SessionAuthentication
@@ -16,14 +21,52 @@ from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle
 from . import selectors, services
 from .errors import Conflict
-from .models import (Application, Category, Center, City, Cohort, Course, Language, Notification,
+from .models import (Application, Category, Center, City, Cohort, Course, EmailCode, Language, Notification,
     Review, Role, Teacher, TrialRegistration, TrialTest, User)
 from .serializers import (ApplicationSerializer, CohortSerializer, ContactSerializer, CourseSerializer,
-    LoginSerializer, ProfileSerializer, RegisterSerializer, ReviewSerializer, TeacherSerializer, TrialSerializer, validated)
+    EmailCodeSerializer, LoginSerializer, PasswordResetSerializer, ProfileSerializer, RegisterSerializer, ReviewSerializer, TeacherSerializer, TrialSerializer, validated)
 
 
 class LoginThrottle(AnonRateThrottle): scope = 'login'
 class RegisterThrottle(AnonRateThrottle): scope = 'register'
+class EmailCodeThrottle(AnonRateThrottle): scope = 'email_code'
+
+
+def send_branded_code(email, code, purpose):
+    reset = purpose == 'reset'
+    subject = 'Багыт — код восстановления пароля' if reset else 'Багыт — подтвердите электронную почту'
+    title = 'Восстановление пароля' if reset else 'Добро пожаловать в Багыт!'
+    action = 'Введите его на странице восстановления пароля. Если вы не запрашивали восстановление, просто проигнорируйте письмо.' if reset else 'Введите этот код в окне регистрации, чтобы подтвердить электронную почту и активировать аккаунт.'
+    body = f'''<!doctype html><html lang="ru"><body style="margin:0;background:#f3f5ef;font-family:Arial,sans-serif;color:#24352d"><div style="max-width:560px;margin:32px auto;background:#fff;border-radius:20px;overflow:hidden"><div style="padding:28px 36px;background:#315b45;color:#fff;font-size:24px;font-weight:bold">Багыт <span style="font-size:13px;font-weight:normal">· подготовка к ОРТ</span></div><div style="padding:34px 36px"><p style="color:#63826b;font-size:12px;letter-spacing:2px">ВАШ СЛЕДУЮЩИЙ ШАГ К ОРТ</p><h1 style="font-size:26px">{title}</h1><p style="line-height:1.6">{action}</p><div style="margin:28px 0;padding:20px;background:#f3f5ef;border-radius:12px;text-align:center;font-size:34px;letter-spacing:9px;font-weight:bold;color:#315b45">{code}</div><p style="color:#68746e;font-size:13px;line-height:1.6">Код действует 10 минут. Никому не сообщайте его. Команда Багыт</p></div></div></body></html>'''
+    send_mail(subject, '', settings.DEFAULT_FROM_EMAIL, [email], html_message=body, fail_silently=False)
+
+
+def issue_email_code(email, purpose, payload=None):
+    code = f'{secrets.randbelow(1_000_000):06d}'
+    stored_payload = dict(payload) if payload else {}
+    if stored_payload:
+        stored_payload['password'] = make_password(stored_payload['password'])
+    record = EmailCode.objects.create(email=email, purpose=purpose, code_hash=make_password(code), payload=stored_payload)
+    try:
+        send_branded_code(email, code, purpose)
+    except Exception:
+        record.delete()
+        raise
+    EmailCode.objects.filter(email=email, purpose=purpose).exclude(pk=record.pk).delete()
+
+
+def verify_email_code(email, purpose, code, expired_message, attempts_message):
+    record = EmailCode.objects.filter(email=email, purpose=purpose).order_by('-created_at').first()
+    if not record or record.created_at < timezone.now() - timedelta(minutes=10):
+        raise ValidationError({'code': [expired_message]})
+    if record.attempts >= 5:
+        record.delete()
+        raise ValidationError({'code': [attempts_message]})
+    if not check_password(code, record.code_hash):
+        record.attempts += 1
+        record.save(update_fields=['attempts'])
+        raise ValidationError({'code': ['Неверный код. Проверьте письмо и попробуйте ещё раз.']})
+    return record
 
 
 def csrf_failure(request, reason=''):
@@ -61,6 +104,7 @@ def auth_login(request):
     data = validated(LoginSerializer, request.data)
     user = authenticate(request, email=data['email'].lower(), password=data['password'])
     if user is None: raise PermissionDenied('Неверная почта или пароль, либо доступ к аккаунту заблокирован.')
+    if not user.email_verified: raise PermissionDenied('Подтвердите электронную почту по коду из письма, отправленного при регистрации.')
     login(request, user)
     services.audit(user, 'login')
     return Response({'user': selectors.profile(user)})
@@ -74,18 +118,106 @@ def auth_login(request):
 def auth_register(request):
     SessionAuthentication().enforce_csrf(request)
     data = validated(RegisterSerializer, request.data)
+    email = data['email'].lower()
+    if User.objects.filter(email__iexact=email).exists(): raise Conflict('Такая почта уже зарегистрирована.')
+    try: issue_email_code(email, 'verify', {key: data[key] for key in ['name', 'phone', 'password', 'role']})
+    except Exception: raise ValidationError({'email': ['Не удалось отправить письмо. Попробуйте позже.']})
+    return Response({'verification_required': True, 'email': email, 'password': data['password']}, status=202)
+
+
+@csrf_protect
+@api_view(['POST'])
+@authentication_classes([])
+@permission_classes([AllowAny])
+@throttle_classes([EmailCodeThrottle])
+def auth_verify_email(request):
+    SessionAuthentication().enforce_csrf(request)
+    data = validated(EmailCodeSerializer, request.data)
+    record = EmailCode.objects.filter(email=data['email'].lower(), purpose='verify').order_by('-created_at').first()
+    if not record or record.created_at < timezone.now() - timedelta(minutes=10): raise ValidationError({'code': ['Код истёк или не найден. Начните регистрацию заново.']})
+    if record.attempts >= 5: record.delete(); raise ValidationError({'code': ['Превышено число попыток. Начните регистрацию заново.']})
+    if not check_password(data['code'], record.code_hash):
+        record.attempts += 1; record.save(update_fields=['attempts'])
+        raise ValidationError({'code': ['Неверный код. Проверьте письмо и попробуйте ещё раз.']})
+    payload = dict(record.payload)
+    staged_password_hash = payload.pop('password', '')
+    raw_password = request.data.get('password', '')
+    if not isinstance(raw_password, str) or not check_password(raw_password, staged_password_hash):
+        raise ValidationError({'code': ['Заявка на регистрацию устарела. Повторите регистрацию.']})
+    payload['password'] = raw_password
     try:
         with transaction.atomic():
-            role = Role.objects.get(name=data['role'])
+            role = Role.objects.get(name=payload['role'])
             city = City.objects.order_by('id').first()
             if not city: raise Conflict('Справочник городов пока не настроен.')
-            user = User.objects.create_user(email=data['email'], password=data['password'], full_name=data['name'], phone=data['phone'], role=role, city=city)
+            user = User.objects.create_user(email=record.email, password=payload['password'], full_name=payload['name'], phone=payload['phone'], role=role, city=city, email_verified=True)
             if role.name == 'center':
-                Center.objects.create(owner=user, city=city, name=data['name'], address='Укажите адрес центра', phone=data['phone'], description='Заполните профиль центра.', mark=data['name'][0])
+                Center.objects.create(owner=user, city=city, name=payload['name'], address='Укажите адрес центра', phone=payload['phone'], description='Заполните профиль центра.', mark=payload['name'][0])
             services.audit(user, 'registered', role=role.name)
-    except IntegrityError: raise Conflict('Пользователь с такой почтой уже существует.')
+    except IntegrityError:
+        record.delete()
+        raise Conflict('Пользователь с такой почтой уже существует.')
+    record.delete()
     login(request, user, backend='django.contrib.auth.backends.ModelBackend')
     return Response({'user': selectors.profile(user)}, status=201)
+
+
+@csrf_protect
+@api_view(['POST'])
+@authentication_classes([])
+@permission_classes([AllowAny])
+@throttle_classes([EmailCodeThrottle])
+def auth_password_reset_request(request):
+    SessionAuthentication().enforce_csrf(request)
+    email = str(request.data.get('email', '')).strip().lower()
+    if len(email) > 254: raise ValidationError({'email': ['Укажите корректную почту.']})
+    from django.core.validators import validate_email
+    try: validate_email(email)
+    except DjangoValidationError: raise ValidationError({'email': ['Укажите корректную почту.']})
+    user = User.objects.filter(email__iexact=email).first()
+    if user and user.email_verified and not user.is_blocked:
+        try: issue_email_code(user.email, 'reset')
+        except Exception: raise ValidationError({'email': ['Не удалось отправить письмо. Попробуйте позже.']})
+    return Response({'ok': True, 'email': email})
+
+
+@csrf_protect
+@api_view(['POST'])
+@authentication_classes([])
+@permission_classes([AllowAny])
+@throttle_classes([EmailCodeThrottle])
+def auth_password_reset_verify_code(request):
+    SessionAuthentication().enforce_csrf(request)
+    data = validated(EmailCodeSerializer, request.data)
+    if not User.objects.filter(email__iexact=data['email']).exists():
+        raise ValidationError({'code': ['Код истёк или не найден. Запросите новый код.']})
+    verify_email_code(
+        data['email'].lower(), 'reset', data['code'],
+        'Код истёк или не найден. Запросите новый код.',
+        'Превышено число попыток. Запросите новый код.',
+    )
+    return Response({'ok': True})
+
+
+@csrf_protect
+@api_view(['POST'])
+@authentication_classes([])
+@permission_classes([AllowAny])
+@throttle_classes([EmailCodeThrottle])
+def auth_password_reset(request):
+    SessionAuthentication().enforce_csrf(request)
+    data = validated(PasswordResetSerializer, request.data)
+    user = User.objects.filter(email__iexact=data['email']).first()
+    if not user: raise ValidationError({'code': ['Код истёк или не найден. Запросите новый код.']})
+    verify_email_code(
+        data['email'].lower(), 'reset', data['code'],
+        'Код истёк или не найден. Запросите новый код.',
+        'Превышено число попыток. Запросите новый код.',
+    )
+    user.set_password(data['password']); user.save(update_fields=['password'])
+    EmailCode.objects.filter(email=user.email, purpose='reset').delete()
+    services.audit(user, 'password_reset')
+    return Response({'ok': True})
 
 
 @csrf_protect

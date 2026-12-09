@@ -32,6 +32,14 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Сначала выполните scripts/setup.ps1}
       STUDENT_PASSWORD: ${STUDENT_PASSWORD}
       CENTER_PASSWORD: ${CENTER_PASSWORD}
+      EMAIL_BACKEND: ${EMAIL_BACKEND:-django.core.mail.backends.smtp.EmailBackend}
+      EMAIL_HOST: ${EMAIL_HOST:-localhost}
+      EMAIL_PORT: ${EMAIL_PORT:-587}
+      EMAIL_HOST_USER: ${EMAIL_HOST_USER:-}
+      EMAIL_HOST_PASSWORD: ${EMAIL_HOST_PASSWORD:-}
+      EMAIL_USE_TLS: ${EMAIL_USE_TLS:-1}
+      EMAIL_USE_SSL: ${EMAIL_USE_SSL:-0}
+      DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL:-Багыт <noreply@bagyt.local>}
       COOKIE_SECURE: "0"
     depends_on:
       db:

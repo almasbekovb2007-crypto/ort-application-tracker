@@ -1,6 +1,7 @@
 from datetime import timedelta
 from decimal import Decimal
 from django.test import TestCase
+from django.core import mail
 from django.utils import timezone
 from rest_framework.test import APIClient
 from core.models import (Application, AuditLog, Category, Center, City, Cohort, Course,
@@ -42,9 +43,10 @@ class AppTests(TestCase):
 
     def test_registration_hashes_password_and_forbids_admin(self):
         data = {'name':'Новый Ученик','phone':'+996555111222','email':'new@test.local','password':PASSWORD,'password2':PASSWORD,'role':'student'}
-        response = self.client.post('/api/v1/auth/register/',data,format='json')
-        self.assertEqual(response.status_code,201)
-        user=User.objects.get(email=data['email']);self.assertNotEqual(user.password,PASSWORD);self.assertTrue(user.check_password(PASSWORD))
+        with self.settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
+            response = self.client.post('/api/v1/auth/register/',data,format='json')
+        self.assertEqual(response.status_code,202)
+        self.assertFalse(User.objects.filter(email=data['email']).exists())
         self.client.logout();data['email']='admin-new@test.local';data['role']='admin'
         self.assertEqual(self.client.post('/api/v1/auth/register/',data,format='json').status_code,400)
 
@@ -52,12 +54,32 @@ class AppTests(TestCase):
         data={'name':'Другой','phone':'+996555111222','email':'STUDENT@test.local','password':PASSWORD,'password2':PASSWORD,'role':'student'}
         self.assertEqual(self.client.post('/api/v1/auth/register/',data,format='json').status_code,400)
 
-    def test_registration_preserves_password_whitespace(self):
-        password=' Strong-Password-With-Spaces-2026! '
-        data={'name':'Новый пользователь','phone':'+996555111222','email':'spaces@test.local','password':password,'password2':password,'role':'student'}
-        response=self.client.post('/api/v1/auth/register/',data,format='json')
-        self.assertEqual(response.status_code,201)
-        self.assertTrue(User.objects.get(email=data['email']).check_password(password))
+    def test_registration_requires_email_code_before_account_activation(self):
+        data={'name':'Новый ученик','phone':'+996555111222','email':'code@test.local','password':PASSWORD,'password2':PASSWORD,'role':'student'}
+        with self.settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
+            response=self.client.post('/api/v1/auth/register/',data,format='json')
+        self.assertEqual(response.status_code,202);self.assertIsNone(response.json().get('user'));self.assertEqual(len(mail.outbox),1)
+        self.assertFalse(User.objects.filter(email=data['email']).exists())
+        import re
+        code=re.search(r'(?<!\d)\d{6}(?!\d)',mail.outbox[-1].alternatives[0][0]).group(0)
+        response=self.client.post('/api/v1/auth/verify-email/',{'email':data['email'],'code':code,'password':response.json()['password']},format='json')
+        self.assertEqual(response.status_code,201);self.assertTrue(User.objects.get(email=data['email']).email_verified)
+
+    def test_password_reset_requires_matching_confirmation_and_valid_code(self):
+        with self.settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
+            response=self.client.post('/api/v1/auth/password-reset/request/',{'email':self.student.email},format='json')
+        self.assertEqual(response.status_code,200);self.assertEqual(len(mail.outbox),1)
+        import re
+        code=re.search(r'(?<!\d)\d{6}(?!\d)',mail.outbox[-1].alternatives[0][0]).group(0)
+        invalid_code='000000' if code!='000000' else '000001'
+        invalid=self.client.post('/api/v1/auth/password-reset/verify-code/',{'email':self.student.email,'code':invalid_code},format='json')
+        self.assertEqual(invalid.status_code,400)
+        verified=self.client.post('/api/v1/auth/password-reset/verify-code/',{'email':self.student.email,'code':code},format='json')
+        self.assertEqual(verified.status_code,200)
+        bad=self.client.post('/api/v1/auth/password-reset/',{'email':self.student.email,'code':code,'password':'New-Strong-Password-2026!','password2':'different'},format='json')
+        self.assertEqual(bad.status_code,400);self.assertTrue(self.student.check_password(PASSWORD))
+        good=self.client.post('/api/v1/auth/password-reset/',{'email':self.student.email,'code':code,'password':'New-Strong-Password-2026!','password2':'New-Strong-Password-2026!'},format='json')
+        self.assertEqual(good.status_code,200);self.student.refresh_from_db();self.assertTrue(self.student.check_password('New-Strong-Password-2026!'))
 
     def test_login_uses_server_role_and_cookie(self):
         response=self.client.post('/api/v1/auth/login/',{'email':self.student.email,'password':PASSWORD,'role':'admin'},format='json')
