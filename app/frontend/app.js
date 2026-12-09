@@ -45,7 +45,7 @@
   const center = id => db.centers.find(c => c.id === Number(id));
   const course = id => db.courses.find(c => c.id === Number(id));
   const roleName = role => ({ student: 'Абитуриент', center: 'Учебный центр', admin: 'Администратор' }[role] || 'Гость');
-  const statuses = { pending: 'На рассмотрении', accepted: 'Принята', rejected: 'Отклонена', cancelled: 'Отменена', approved: 'Опубликовано', closed: 'Набор закрыт', open: 'Набор открыт', registered: 'Вы записаны', held: 'Демо-взнос подтверждён', 'not-required': 'Без взноса' };
+  const statuses = { pending: 'На рассмотрении', accepted: 'Принята', rejected: 'Отклонена', cancelled: 'Отменена', approved: 'Опубликовано', closed: 'Набор закрыт', open: 'Набор открыт', registered: 'Вы записаны', held: 'Демо-взнос подтверждён', 'not-required': 'Без взноса', unpaid: 'Не оплачено', paid: 'Оплачено', 'payment-pending': 'Ожидает подтверждения оплаты', 'payment-failed': 'Оплата не прошла' };
   const badge = (status, text) => `<span class="badge ${escape(status)}">${escape(text || statuses[status] || status)}</span>`;
   const button = (action, text, extra = '', style = 'btn-outline') => `<button class="btn btn-small ${style}" data-action="${action}" ${extra}>${text}</button>`;
   const breadcrumbs = title => `<div class="breadcrumbs"><a href="#/">Главная</a><span>/</span><span>${escape(title)}</span></div>`;
@@ -185,7 +185,7 @@
   }
   function dashboardShell(role, tab, body) {
     const name = role === 'center' ? center(session.centerId)?.name || 'Мой центр' : user()?.name || roleName(role);
-    const links = role === 'student' ? [['overview', '◎ Обзор'], ['applications', '▦ Мои заявки'], ['tests', '◷ Мои тесты'], ['profile', '⚙ Профиль']] : role === 'center' ? [['overview', '◎ Обзор'], ['courses', '▦ Курсы и потоки'], ['teachers', '◉ Преподаватели'], ['applications', '↗ Заявки'], ['students', '◉ Ученики'], ['tests', '◷ Пробные тесты'], ['profile', '⚙ Профиль центра']] : [['overview', '◎ Обзор'], ['centers', '◇ Центры'], ['courses', '▦ Курсы'], ['reviews', '☆ Отзывы'], ['users', '◉ Пользователи'], ['categories', '≡ Категории'], ['logs', '◷ Журнал']];
+    const links = role === 'student' ? [['overview', '◎ Обзор'], ['applications', '▦ Мои заявки'], ['tests', '◷ Мои тесты'], ['cards', '▭ Банковские карты'], ['profile', '⚙ Профиль']] : role === 'center' ? [['overview', '◎ Обзор'], ['courses', '▦ Курсы и потоки'], ['teachers', '◉ Преподаватели'], ['applications', '↗ Заявки'], ['students', '◉ Ученики'], ['tests', '◷ Пробные тесты'], ['profile', '⚙ Профиль центра']] : [['overview', '◎ Обзор'], ['centers', '◇ Центры'], ['courses', '▦ Курсы'], ['reviews', '☆ Отзывы'], ['users', '◉ Пользователи'], ['categories', '≡ Категории'], ['logs', '◷ Журнал']];
     return `<div class="container dashboard-layout"><aside class="dashboard-sidebar"><div class="dashboard-user"><div class="avatar">${escape(name.slice(0, 1))}</div><b>${escape(name)}</b><small>${roleName(role)}</small></div><nav class="side-nav" aria-label="Кабинет">${[...links, ['notifications', '♧ Уведомления'], ...(role === 'admin' ? [['profile', '⚙ Безопасность']] : [])].map(([id, text]) => `<a class="${tab === id ? 'active' : ''}" href="#/dashboard/${role}/${id}">${text}</a>`).join('')}<button data-action="logout">Выйти ↗</button></nav></aside><div class="dashboard-main">${!storageAvailable ? '<p class="notice warning">Локальная память браузера недоступна. Изменения сохраняются только до закрытия страницы.</p>' : ''}${body}</div></div>`;
   }
   function dashTitle(title, description, action = '') { return `<div class="dashboard-title"><div><h1>${title}</h1><p>${description}</p></div>${action}</div>`; }
@@ -193,22 +193,43 @@
   function table(headers, rows) { return `<div class="data-table-wrap"><table class="data-table"><thead><tr>${headers.map(h => `<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.length ? rows.join('') : `<tr><td colspan="${headers.length}">Пока нет данных.</td></tr>`}</tbody></table></div>`; }
   function applicationRow(a, asCenter = false) {
     const item = course(a.courseId), group = ORT.findCohort(db, a.cohortId)?.cohort;
-    return `<article class="application-row"><div>${badge(a.status)}<h3>${escape(asCenter ? a.name : item?.title)}</h3><p>${escape(asCenter ? item?.title + ' · ' + a.phone : center(a.centerId)?.name)} · ${escape(group?.name)}</p><p>${escape(group?.schedule)} · Подана ${date(a.created)}</p><p>Стоимость программы при подаче: ${money(a.price)}</p>${a.comment ? `<p>Комментарий: ${escape(a.comment)}</p>` : ''}${a.reason ? `<p>Решение центра: ${escape(a.reason)}</p>` : ''}</div><div class="application-actions">${asCenter ? a.status === 'pending' ? button('decide', 'Принять', `data-id="${a.id}" data-status="accepted"`, 'btn-green') + button('reject-application', 'Отклонить', `data-id="${a.id}"`, 'btn-danger') : '' : (['pending','accepted'].includes(a.status) ? button('cancel-application','Отменить',`data-id="${a.id}"`) : '') + (a.status === 'accepted' && !db.reviews.some(r => r.applicationId === a.id) ? button('review','Оставить отзыв',`data-id="${a.id}"`) : '') + (a.status === 'accepted' ? button('confirmation','Подтверждение',`data-id="${a.id}"`) : '')}</div></article>`;
+    return `<article class="application-row"><div>${badge(a.status)}<h3>${escape(asCenter ? a.name : item?.title)}</h3><p>${escape(asCenter ? item?.title + ' · ' + a.phone : center(a.centerId)?.name)} · ${escape(group?.name)}</p><p>${escape(group?.schedule)} · Подана ${date(a.created)}</p><p>Стоимость программы при подаче: ${money(a.price)}</p>${a.comment ? `<p>Комментарий: ${escape(a.comment)}</p>` : ''}${a.reason ? `<p>Решение центра: ${escape(a.reason)}</p>` : ''}</div><div class="application-actions">${asCenter ? a.status === 'pending' ? button('decide', 'Принять', `data-id="${a.id}" data-status="accepted"`, 'btn-green') + button('reject-application', 'Отклонить', `data-id="${a.id}"`, 'btn-danger') : '' : (['pending','accepted'].includes(a.status) ? button('cancel-application','Отменить',`data-id="${a.id}"`) : '') + (a.status === 'accepted' && !db.reviews.some(r => r.applicationId === a.id) ? button('review','Оставить отзыв',`data-id="${a.id}"`) : '') + (a.status === 'accepted' ? button('confirmation','Подтверждение',`data-id="${a.id}"`) : '') + (a.status === 'accepted' && db.paymentsEnabled && ['unpaid','payment-pending','payment-failed'].includes(a.payment) ? button('pay-application','Оплатить онлайн',`data-id="${a.id}"`,'btn-green') : '')}${!asCenter && a.status === 'accepted' && a.payment !== 'not-required' ? `<p class="filter-caption">${badge(a.payment)}</p>` : ''}</div></article>`;
   }
 
 
   function profileForm(isCenter = false) {
     const u = user(), c = isCenter ? center(session.centerId) : null;
-    return `<form id="${isCenter ? 'center-profile-form' : 'profile-form'}" class="panel"><h2>${isCenter ? 'Информация о центре' : 'Личные данные'}</h2><div class="form-grid"><label>${isCenter ? 'Название центра' : 'Имя и фамилия'}<input name="name" required maxlength="150" value="${escape(c?.name || u?.name)}" autocomplete="name"></label><label>Телефон<input name="phone" type="tel" required pattern="[+0-9 ()-]{9,20}" maxlength="20" value="${escape(c?.phone || u?.phone)}" autocomplete="tel"></label><label>Электронная почта<input name="email" type="email" required value="${escape(u?.email)}" autocomplete="email"></label><label>Город<select name="city">${optionList(['Бишкек', 'Ош', 'Каракол'], c?.city || u?.city).replace('<option value="">Все</option>', '')}</select></label>${isCenter ? `<label class="full">Адрес<input name="address" required maxlength="250" value="${escape(c?.address)}"></label><label class="full">О центре<textarea name="description" required maxlength="2000">${escape(c?.description)}</textarea></label>` : `<label class="full">Школа<input name="school" maxlength="150" value="${escape(u?.school || '')}"></label>`}</div><div class="form-error" role="alert"></div><div class="form-actions"><button class="btn btn-green" type="submit">Сохранить изменения ✓</button></div><p class="notice spacer-top">Поля профиля сохраняются в системе. Контакты из заявки доступны выбранному центру и администрации. Название, адрес и телефон учебного центра публикуются в каталоге после проверки.</p></form>`;
+    return `<form id="${isCenter ? 'center-profile-form' : 'profile-form'}" class="panel"><h2>${isCenter ? 'Информация о центре' : 'Личные данные'}</h2><div class="form-grid"><label>${isCenter ? 'Название центра' : 'Имя и фамилия'}<input name="name" required maxlength="150" value="${escape(c?.name || u?.name)}" autocomplete="name"></label><label>Телефон<input name="phone" type="tel" required pattern="[+0-9 ()-]{9,20}" maxlength="20" value="${escape(c?.phone || u?.phone)}" autocomplete="tel"></label><label>Электронная почта<input name="email" type="email" readonly aria-readonly="true" title="Подтверждённую почту нельзя изменить" value="${escape(u?.email)}" autocomplete="email"></label><label>Город<select name="city">${optionList(['Бишкек', 'Ош', 'Каракол'], c?.city || u?.city).replace('<option value="">Все</option>', '')}</select></label>${isCenter ? `<label class="full">Адрес<input name="address" required maxlength="250" value="${escape(c?.address)}"></label><label class="full">О центре<textarea name="description" required maxlength="2000">${escape(c?.description)}</textarea></label>` : `<label class="full">Школа<input name="school" maxlength="150" value="${escape(u?.school || '')}"></label>`}</div><div class="form-error" role="alert"></div><div class="form-actions"><button class="btn btn-green" type="submit">Сохранить изменения ✓</button></div><p class="notice spacer-top">Поля профиля сохраняются в системе. Контакты из заявки доступны выбранному центру и администрации. Название, адрес и телефон учебного центра публикуются в каталоге после проверки.</p></form>`;
+  }
+  function cardsPage() {
+    const note = { done: 'Данные карты переданы в Stripe. Карта появится в списке после подтверждения платёжной системой.', cancelled: 'Добавление карты отменено.' }[current.params.get('setup')];
+    return dashTitle('Банковские карты', 'Карты хранятся в Stripe и привязаны только к вашему аккаунту. Номер карты и CVC не передаются на сервер Багыт.', '<button class="btn btn-green btn-small" data-action="add-card">Добавить карту ↗</button>') + (note ? `<p class="notice">${note}</p>` : '') + '<section class="panel" id="cards-panel" aria-live="polite"><p class="muted">Загружаем сохранённые карты…</p></section>';
+  }
+  const setupStatuses = { pending: 'Ожидает подтверждения Stripe', succeeded: 'Карта привязана', failed: 'Не удалось привязать карту' };
+  let cardsTicket = 0;
+  async function loadCards() {
+    const panel = $('#cards-panel'); if (!panel) return;
+    const ticket = ++cardsTicket;
+    let data;
+    try { data = await api('billing/cards/'); }
+    catch (error) { if (ticket === cardsTicket && panel.isConnected) panel.innerHTML = `<p class="form-error" role="alert">${escape(error.message)}</p>${button('refresh-cards', 'Повторить')}`; return; }
+    if (ticket !== cardsTicket || !panel.isConnected) return;
+    if (!data.enabled) { panel.innerHTML = '<p class="muted">Онлайн-оплата пока не подключена. Сохранение карт станет доступно после настройки платёжной системы.</p>'; document.querySelector('[data-action="add-card"]')?.setAttribute('disabled', ''); return; }
+    const setup = data.setup ? `<p class="filter-caption">Последняя привязка: ${badge(data.setup.status === 'succeeded' ? 'approved' : data.setup.status === 'failed' ? 'rejected' : 'pending', setupStatuses[data.setup.status])} ${data.setup.status === 'pending' ? button('refresh-cards', 'Обновить статус') : ''}</p>` : '';
+    const mode = data.environment === 'test' ? '<p class="notice warning">Тестовый режим Stripe: используйте только тестовые карты, реальные списания не производятся.</p>' : '';
+    const cards = data.cards.length ? data.cards.map(c => `<article class="application-row"><div><h3>${escape(c.brand.toUpperCase())} •••• ${escape(c.last4)}</h3><p class="muted">Действует до ${escape(String(c.expMonth).padStart(2, '0'))}/${escape(c.expYear)}</p></div><div class="application-actions">${button('delete-card', 'Удалить', `data-id="${c.id}"`, 'btn-danger')}</div></article>`).join('') : '<p class="muted">Сохранённых карт пока нет.</p>';
+    panel.innerHTML = mode + setup + cards;
   }
   function studentDashboard(tab) {
     const mine = db.applications.filter(a => a.userId === user().id).slice().reverse();
     const tests = db.trialRegistrations.filter(r => r.userId === user().id && r.status === 'registered');
     let body = '';
     if (tab === 'profile') body = dashTitle('Твой профиль', 'Здесь можно обновить контактные данные.') + profileForm() + passwordForm();
+    else if (tab === 'cards') body = cardsPage();
     else if (tab === 'tests') body = dashTitle('Твои пробные тесты', 'Все записи и время проведения — под рукой.') + (tests.length ? `<div class="panel">${tests.map(r => { const t = db.trials.find(t => t.id === r.testId); return `<article class="application-row"><div>${badge('registered')}<h3>${escape(t.title)}</h3><p>${date(t.date, { hour: '2-digit', minute: '2-digit' })} · ${escape(t.address)}</p><p>${t.price ? money(t.price) + '' : 'Бесплатно'}</p></div>${button('cancel-trial', 'Отменить запись', `data-id="${escape(r.id)}"`)}</article>`; }).join('')}</div>` : empty('Твой первый тест впереди', 'Выбери пробный ОРТ, чтобы узнать свой уровень.', '#/trials', 'Выбрать тест'));
     else {
-      body = dashTitle(tab === 'overview' ? 'Привет, ' + escape(user().name.split(' ')[0]) + ' ↗' : 'Твои заявки', 'Большая цель складывается из маленьких шагов.', '<a class="btn btn-green btn-small" href="#/catalog">Найти курс ↗</a>');
+      const paymentNote = { done: 'Спасибо! Статус оплаты обновится, как только Stripe подтвердит платёж.', cancelled: 'Оплата отменена. Вы можете вернуться к ней в любое время.' }[current.params.get('payment')];
+      body = (paymentNote ? `<p class="notice">${paymentNote}</p>` : '') + dashTitle(tab === 'overview' ? 'Привет, ' + escape(user().name.split(' ')[0]) + ' ↗' : 'Твои заявки', 'Большая цель складывается из маленьких шагов.', '<a class="btn btn-green btn-small" href="#/catalog">Найти курс ↗</a>');
       if (tab === 'overview') body += stats([['На рассмотрении', mine.filter(a => a.status === 'pending').length], ['Зачислений на курсы', mine.filter(a => a.status === 'accepted').length], ['Пробных тестов впереди', tests.length]]);
       body += mine.length ? `<section class="panel"><h2>${tab === 'overview' ? 'Последние заявки' : 'История заявок'}</h2>${(tab === 'overview' ? mine.slice(0, 3) : mine).map(a => applicationRow(a)).join('')}</section>` : empty('Начнём твою историю?', 'Найди подходящий курс и подай первую заявку. Здесь появятся её статус и расписание.');
       if (tab === 'overview') body += `<div class="journey-strip"><div><h3>Всё, что понравилось</h3><p>Сохранено курсов: ${db.favorites.length}. Возвращайся к ним в любое время.</p></div><a href="#/catalog?favorites=1" class="text-link">В избранное ↗</a></div>`;
@@ -249,7 +270,7 @@
   function dashboard(role, tab = 'overview') {
     if (!['student', 'center', 'admin'].includes(role)) return notFound();
     if (!session || session.role !== role || !user() || user().blocked) return `<div class="container section">${empty('Это твой рабочий кабинет', 'Войдите в аккаунт нужной роли, чтобы продолжить.', '#/', 'На главную')}<div class="text-center spacer-top">${button('workspace', 'Войти: ' + roleName(role), `data-role="${role}"`, 'btn-green')}</div></div>`;
-    const allowed = { student: ['overview', 'applications', 'tests', 'profile', 'notifications'], center: ['overview', 'courses', 'teachers', 'applications', 'students', 'tests', 'profile', 'notifications'], admin: ['overview', 'centers', 'courses', 'reviews', 'users', 'categories', 'logs', 'profile', 'notifications'] };
+    const allowed = { student: ['overview', 'applications', 'tests', 'cards', 'profile', 'notifications'], center: ['overview', 'courses', 'teachers', 'applications', 'students', 'tests', 'profile', 'notifications'], admin: ['overview', 'centers', 'courses', 'reviews', 'users', 'categories', 'logs', 'profile', 'notifications'] };
     if (!allowed[role].includes(tab)) return notFound();
     if (tab === 'notifications') return dashboardShell(role, tab, notificationsPage());
     if (role === 'admin' && tab === 'profile') return dashboardShell(role, tab, dashTitle('Безопасность аккаунта', 'Изменение пароля администратора.') + passwordForm());
@@ -270,6 +291,7 @@
     else if (parts[0] === 'dashboard') { html = dashboard(parts[1], parts[2]); title = 'Личный кабинет'; }
     else html = notFound();
     $('#main').innerHTML = html; document.title = title + ' — Багыт'; updateHeader();
+    if ($('#cards-panel')) loadCards();
     $('#navigation').classList.remove('open'); $('.menu-toggle').setAttribute('aria-expanded', 'false');
   }
 
@@ -418,6 +440,14 @@
       else if (action === 'cancel-application') confirmAction('Отменить заявку?','Учебный центр увидит отмену. Если заявка была принята, место освободится.','confirm-cancel',id);
       else if (action === 'confirm-cancel') {await mutate(`applications/${id}/cancel/`);closeModal();toast('Заявка отменена.');}
       else if (action === 'cancel-trial') confirmAction('Отменить запись на тест?','Место станет доступно другим участникам.','confirm-cancel-trial',id);
+      else if (action === 'add-card' || action === 'pay-application') {
+        requireRole('student'); element.disabled = true;
+        try { const result = await api(action === 'add-card' ? 'billing/cards/setup/' : `applications/${Number(id)}/payments/`, 'POST', {}); if (!/^https:\/\/checkout\.stripe\.com\//.test(result.url || '')) throw new Error('Не удалось открыть страницу оплаты Stripe.'); toast('Переходим на защищённую страницу Stripe…'); location.assign(result.url); }
+        finally { element.disabled = false; }
+      }
+      else if (action === 'refresh-cards') loadCards();
+      else if (action === 'delete-card') confirmAction('Удалить карту?', 'Карта будет отвязана от вашего аккаунта в Stripe.', 'confirm-delete-card', id);
+      else if (action === 'confirm-delete-card') { await api(`billing/cards/${Number(id)}/`, 'DELETE'); closeModal(); toast('Карта удалена.'); loadCards(); }
       else if (action === 'confirm-cancel-trial') {await mutate(`trial-registrations/${id}/cancel/`);closeModal();toast('Запись отменена.');}
       else if (action === 'confirmation') {
         requireRole('student');const a=db.applications.find(a=>a.id===Number(id)&&a.userId===user().id&&a.status==='accepted');

@@ -59,9 +59,22 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.IsAuthenticated'],
     'DEFAULT_RENDERER_CLASSES': ['rest_framework.renderers.JSONRenderer'],
     'EXCEPTION_HANDLER': 'core.errors.api_exception_handler',
-    'DEFAULT_THROTTLE_RATES': {'login': '30/hour', 'register': '10/hour', 'email_code': '10/hour'},
+    'DEFAULT_THROTTLE_RATES': {'login': '30/hour', 'register': '10/hour', 'email_code': '10/hour',
+        'password_change': '10/hour', 'billing': '60/hour'},
+    # Nginx overwrites X-Forwarded-For with the client address; without this every
+    # anonymous throttle was keyed on the proxy IP and shared by all visitors.
+    'NUM_PROXIES': int(os.getenv('NUM_PROXIES', '1')),
     'TEST_REQUEST_DEFAULT_FORMAT': 'json',
 }
+# Stripe (server-side only). The mode is derived from the key prefix and must match
+# STRIPE_MODE; live keys additionally require STRIPE_ALLOW_LIVE=1.
+STRIPE_SECRET_KEY = os.getenv('STRIPE_SECRET_KEY', '')
+STRIPE_WEBHOOK_SECRET = os.getenv('STRIPE_WEBHOOK_SECRET', '')
+STRIPE_MODE = os.getenv('STRIPE_MODE', 'test')
+STRIPE_ALLOW_LIVE = os.getenv('STRIPE_ALLOW_LIVE', '0') == '1'
+STRIPE_CURRENCY = os.getenv('STRIPE_CURRENCY', 'kgs').lower()
+STRIPE_TIMEOUT_SECONDS = float(os.getenv('STRIPE_TIMEOUT_SECONDS', '10'))
+APP_BASE_URL = os.getenv('APP_BASE_URL', 'http://localhost:8088').rstrip('/')
 LOGGING = {'version': 1, 'disable_existing_loggers': False,
     'handlers': {'console': {'class': 'logging.StreamHandler'}},
     'root': {'handlers': ['console'], 'level': 'INFO'}}

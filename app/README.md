@@ -1,6 +1,6 @@
 # Багыт платформа подготовки к ОРТ
 
-Рабочая локальная версия на Django, PostgreSQL и HTML/CSS/JavaScript. Регистрация, пароли, роли, каталог, заявки, пробные тесты, отзывы, модерация и уведомления работают через сервер и базу `ortCourses`. Онлайн-оплата не реализована: нет платёжных экранов, запросов к провайдеру и платёжных API.
+Рабочая локальная версия на Django, PostgreSQL и HTML/CSS/JavaScript. Регистрация, пароли, роли, каталог, заявки, пробные тесты, отзывы, модерация и уведомления работают через сервер и базу `ortCourses`. Онлайн-оплата принятых заявок и сохранение банковских карт работают через Stripe (раздел «Оплата через Stripe»); без ключей Stripe платёжные функции выключены.
 
 Приложение находится в `D:\5-семестр\ППРПО\ЛБ\app`. Единственный фронтенд находится в `app/frontend` и используется Docker-приложением. Папка `architecture` рядом с `app` содержит проектные материалы. Новую рабочую версию нужно открывать через Docker по HTTP; двойной щелчок по HTML не запускает Django.
 
@@ -58,7 +58,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1
 
 При заполнении потока набор закрывается автоматически. Отмена принятой заявки освобождает место и открывает только автоматически закрытый поток; вручную закрытый набор остаётся закрытым. Уменьшить вместимость ниже числа принятых учеников нельзя.
 
-Регистрационный взнос в этой версии всегда равен нулю. Таблица `payments` сохранена пустой для совместимости с исходной схемой. Будущие платежи потребуют отдельного согласования правил резервирования/возврата и отдельной реализации.
+Регистрационный взнос в этой версии всегда равен нулю. Онлайн-оплата принятой заявки (таблица `payments`) не влияет на места и статус заявки; правила возвратов пока не автоматизированы.
+
+## Оплата через Stripe
+
+Каждый пользователь ОРТ получает собственного Stripe Customer (`stripe_customers`: одна запись на пару пользователь + окружение test/live). Customer создаётся после подтверждения почты; если Stripe недоступен, регистрация всё равно завершается, а создание повторяется при первом обращении к оплате/картам или командой `python manage.py sync_stripe_customers` (`--all-users` создаёт Customer существующим пользователям).
+
+- Оплата: абитуриент нажимает «Оплатить онлайн» у принятой заявки; сервер берёт владельца, сумму (`price_snapshot`) и валюту (`STRIPE_CURRENCY`) из БД и создаёт Stripe Checkout Session с Customer этого пользователя. Статус оплаты меняется только по webhook.
+- Карты: раздел «Банковские карты» в кабинете абитуриента. Карта вводится только на странице Stripe (Checkout в режиме setup); в БД хранятся бренд, последние 4 цифры и срок действия. Удалить можно только свою карту.
+- Webhook: `POST /api/v1/payments/stripe/webhook/`, подпись проверяется, каждое событие обрабатывается один раз. События: `checkout.session.completed`, `setup_intent.succeeded`, `setup_intent.setup_failed`, `payment_method.attached`, `payment_method.detached`, `payment_intent.succeeded`, `payment_intent.payment_failed`.
+
+Переменные `.env`: `STRIPE_MODE=test`, `STRIPE_SECRET_KEY=sk_test_...`, `STRIPE_WEBHOOK_SECRET=whsec_...`, `STRIPE_CURRENCY=kgs`, `APP_BASE_URL=http://localhost:8088`. Ключ режима, не совпадающего с `STRIPE_MODE`, отклоняется; live-ключ работает только при `STRIPE_MODE=live` и `STRIPE_ALLOW_LIVE=1`. Для локальной разработки webhook перенаправляется командой `stripe listen --forward-to localhost:8088/api/v1/payments/stripe/webhook/`, а выданный ею `whsec_...` записывается в `STRIPE_WEBHOOK_SECRET`.
 
 ## Подключение через pgAdmin
 
@@ -104,7 +114,7 @@ docker compose ps
 docker compose logs --tail 100 web
 ```
 
-Тестовый запуск создаёт отдельную `test_ortCourses`, не очищает рабочую `ortCourses`, затем удаляет тестовую базу. Проверки включают роли и владельцев, хеширование паролей, CSRF, уникальность заявок, вместимость, конкурентное принятие последнего места на PostgreSQL, отмену, отзывы и модерацию, пробные тесты, блокировку и отсутствие платёжных маршрутов.
+Тестовый запуск создаёт отдельную `test_ortCourses`, не очищает рабочую `ortCourses`, затем удаляет тестовую базу. Проверки включают роли и владельцев, хеширование паролей, CSRF, уникальность заявок, вместимость, конкурентное принятие последнего места на PostgreSQL, отмену, отзывы и модерацию, пробные тесты, блокировку, а также Stripe-интеграцию (`core/tests/test_billing.py`, Stripe подменён без сетевых запросов).
 
 `config/sqlite_checks.py` предназначен только для быстрых дополнительных проверок, когда Docker недоступен. PostgreSQL является рабочей БД; SQLite не проверяет блокировки и составные FK PostgreSQL.
 
@@ -137,7 +147,7 @@ app/
 
 Префикс `/api/v1/`. Публичный `GET bootstrap/` отдаёт каталог без пользователей/заявок; после входа добавляет только доступные текущей роли данные. Закрытые команды проверяют роль и владельца на сервере. Клиент не управляет своим статусом и не назначает себе роль администратора.
 
-Основные маршруты: `auth/csrf/`, `auth/register/`, `auth/login/`, `auth/logout/`, `auth/password/`, `me/`, `dictionary/`, `applications/`, `applications/{id}/cancel/`, `applications/{id}/review/`, `center/courses/`, `center/courses/{id}/cohorts/`, `center/cohorts/{id}/`, `center/applications/{id}/accept/`, `center/applications/{id}/reject/`, `center/trial-tests/`, `trial-tests/{id}/registrations/`, `trial-registrations/{id}/cancel/`, `admin/{centers,courses,reviews}/{id}/{approve,reject}/`, `admin/categories/`, `notifications/{id}/read/`.
+Основные маршруты: `auth/csrf/`, `auth/register/`, `auth/login/`, `auth/logout/`, `auth/password/`, `me/`, `dictionary/`, `applications/`, `applications/{id}/cancel/`, `applications/{id}/review/`, `center/courses/`, `center/courses/{id}/cohorts/`, `center/cohorts/{id}/`, `center/applications/{id}/accept/`, `center/applications/{id}/reject/`, `center/trial-tests/`, `trial-tests/{id}/registrations/`, `trial-registrations/{id}/cancel/`, `admin/{centers,courses,reviews}/{id}/{approve,reject}/`, `admin/categories/`, `notifications/{id}/read/`, `applications/{id}/payments/`, `billing/cards/`, `billing/cards/setup/`, `billing/cards/{id}/`, `payments/stripe/webhook/`.
 
 При росте каталога и числа пользователей агрегированный `bootstrap` следует заменить пагинированными списками отдельных разделов и поиском на сервере. Нагрузочные показатели ТЗ в 500 одновременных пользователей этой локальной проверкой не подтверждались.
 

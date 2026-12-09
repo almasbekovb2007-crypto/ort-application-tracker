@@ -34,4 +34,9 @@ urlpatterns = [
     path('api/v1/admin/categories/', views.categories),
     path('api/v1/admin/categories/<int:pk>/', views.categories),
     path('api/v1/notifications/<int:pk>/read/', views.notification_read),
+    path('api/v1/applications/<int:pk>/payments/', views.application_payment),
+    path('api/v1/billing/cards/', views.billing_cards),
+    path('api/v1/billing/cards/setup/', views.billing_card_setup),
+    path('api/v1/billing/cards/<int:pk>/', views.billing_card_delete),
+    path('api/v1/payments/stripe/webhook/', views.stripe_webhook),
 ]

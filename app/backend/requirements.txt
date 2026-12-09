@@ -6,4 +6,10 @@ asgiref==3.13.0
 sqlparse==0.6.1
 packaging==26.3
 tzdata==2026.6; sys_platform == "win32"
-typing_extensions==4.16.0; python_version < "3.13"
+typing_extensions==4.16.0
+stripe==17.1.0
+requests==2.34.2
+urllib3==2.8.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.21

@@ -52,7 +52,7 @@ class PasswordResetSerializer(EmailCodeSerializer):
 
 
 class ProfileSerializer(ContactSerializer):
-    email = serializers.EmailField()
+    email = serializers.EmailField(required=False)
     city = serializers.CharField(max_length=100)
     school = serializers.CharField(max_length=150, allow_blank=True, required=False)
     address = serializers.CharField(max_length=250, required=False)

@@ -41,6 +41,12 @@ services:
       EMAIL_USE_SSL: ${EMAIL_USE_SSL:-0}
       DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL:-Багыт <noreply@bagyt.local>}
       COOKIE_SECURE: "0"
+      STRIPE_MODE: ${STRIPE_MODE:-test}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_ALLOW_LIVE: ${STRIPE_ALLOW_LIVE:-0}
+      STRIPE_CURRENCY: ${STRIPE_CURRENCY:-kgs}
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:${APP_PORT:-8088}}
     depends_on:
       db:
         condition: service_healthy

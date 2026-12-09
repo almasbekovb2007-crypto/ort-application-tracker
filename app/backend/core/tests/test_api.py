@@ -59,10 +59,11 @@ class AppTests(TestCase):
         with self.settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
             response=self.client.post('/api/v1/auth/register/',data,format='json')
         self.assertEqual(response.status_code,202);self.assertIsNone(response.json().get('user'));self.assertEqual(len(mail.outbox),1)
+        self.assertNotIn('password',response.json())
         self.assertFalse(User.objects.filter(email=data['email']).exists())
         import re
         code=re.search(r'(?<!\d)\d{6}(?!\d)',mail.outbox[-1].alternatives[0][0]).group(0)
-        response=self.client.post('/api/v1/auth/verify-email/',{'email':data['email'],'code':code,'password':response.json()['password']},format='json')
+        response=self.client.post('/api/v1/auth/verify-email/',{'email':data['email'],'code':code,'password':data['password']},format='json')
         self.assertEqual(response.status_code,201);self.assertTrue(User.objects.get(email=data['email']).email_verified)
 
     def test_password_reset_requires_matching_confirmation_and_valid_code(self):
@@ -207,11 +208,22 @@ class AppTests(TestCase):
     def test_categories_in_use_cannot_be_deleted(self):
         self.assertEqual(self.as_user(self.admin).delete(f'/api/v1/admin/categories/{self.category.id}/').status_code,409)
 
-    def test_payment_routes_do_not_exist(self):
+    def test_unknown_payment_routes_do_not_exist_and_payments_disabled_without_keys(self):
         self.as_user(self.student)
-        for route in ['/api/v1/payments/','/api/v1/applications/1/payments/','/api/v1/payments/freedom-pay/callback/']:
+        for route in ['/api/v1/payments/','/api/v1/payments/freedom-pay/callback/']:
             self.assertEqual(self.client.post(route,{},format='json').status_code,404)
+        application=Application.objects.create(student=self.student,cohort=self.cohort,status='accepted',contact_name='Имя',contact_phone='+996555111222',price_snapshot=100)
+        with self.settings(STRIPE_SECRET_KEY=''):
+            self.assertEqual(self.client.post(f'/api/v1/applications/{application.id}/payments/',{},format='json').status_code,503)
+            self.assertFalse(self.client.get('/api/v1/health/').json()['payments_enabled'])
         self.assertEqual(Payment.objects.count(),0)
+
+    def test_profile_cannot_change_verified_email(self):
+        values={'name':'Новое Имя','phone':'+996555111222','email':'hijack@test.local','city':'Бишкек'}
+        self.assertEqual(self.as_user(self.student).patch('/api/v1/me/',values,format='json').status_code,400)
+        self.student.refresh_from_db();self.assertEqual(self.student.email,'student@test.local')
+        values['email']=self.student.email
+        self.assertEqual(self.client.patch('/api/v1/me/',values,format='json').status_code,200)
 
     def test_notification_is_private(self):
         notification=Notification.objects.create(user=self.student,title='Личное',message='Сообщение')

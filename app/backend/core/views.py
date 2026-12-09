@@ -11,15 +11,20 @@ from django.middleware.csrf import get_token
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from datetime import timedelta
+import json
+import logging
 import secrets
+import stripe
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
 from rest_framework.decorators import api_view, authentication_classes, permission_classes, throttle_classes
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
-from rest_framework.throttling import AnonRateThrottle
-from . import selectors, services
+from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
+from . import billing, selectors, services
 from .errors import Conflict
 from .models import (Application, Category, Center, City, Cohort, Course, EmailCode, Language, Notification,
     Review, Role, Teacher, TrialRegistration, TrialTest, User)
@@ -30,6 +35,11 @@ from .serializers import (ApplicationSerializer, CohortSerializer, ContactSerial
 class LoginThrottle(AnonRateThrottle): scope = 'login'
 class RegisterThrottle(AnonRateThrottle): scope = 'register'
 class EmailCodeThrottle(AnonRateThrottle): scope = 'email_code'
+class PasswordChangeThrottle(UserRateThrottle): scope = 'password_change'
+class BillingThrottle(UserRateThrottle): scope = 'billing'
+
+
+logger = logging.getLogger('core.views')
 
 
 def send_branded_code(email, code, purpose):
@@ -77,7 +87,7 @@ def csrf_failure(request, reason=''):
 @permission_classes([AllowAny])
 def health(request):
     with connection.cursor() as cursor: cursor.execute('SELECT 1')
-    return Response({'status': 'ok', 'payments_enabled': False})
+    return Response({'status': 'ok', 'payments_enabled': billing.payments_enabled()})
 
 
 @ensure_csrf_cookie
@@ -122,7 +132,7 @@ def auth_register(request):
     if User.objects.filter(email__iexact=email).exists(): raise Conflict('Такая почта уже зарегистрирована.')
     try: issue_email_code(email, 'verify', {key: data[key] for key in ['name', 'phone', 'password', 'role']})
     except Exception: raise ValidationError({'email': ['Не удалось отправить письмо. Попробуйте позже.']})
-    return Response({'verification_required': True, 'email': email, 'password': data['password']}, status=202)
+    return Response({'verification_required': True, 'email': email}, status=202)
 
 
 @csrf_protect
@@ -154,10 +164,12 @@ def auth_verify_email(request):
             if role.name == 'center':
                 Center.objects.create(owner=user, city=city, name=payload['name'], address='Укажите адрес центра', phone=payload['phone'], description='Заполните профиль центра.', mark=payload['name'][0])
             services.audit(user, 'registered', role=role.name)
+            billing.queue_customer(user)
     except IntegrityError:
         record.delete()
         raise Conflict('Пользователь с такой почтой уже существует.')
     record.delete()
+    billing.create_customer_after_registration(user)
     login(request, user, backend='django.contrib.auth.backends.ModelBackend')
     return Response({'user': selectors.profile(user)}, status=201)
 
@@ -234,9 +246,10 @@ def auth_logout(request):
 def me(request):
     if request.method == 'GET': return Response(selectors.profile(request.user))
     data = validated(ProfileSerializer, request.data)
-    if User.objects.filter(email__iexact=data['email']).exclude(pk=request.user.pk).exists(): raise Conflict('Эта почта уже используется.')
+    if data.get('email') and data['email'].lower() != request.user.email.lower():
+        raise ValidationError({'email': ['Подтверждённую почту нельзя изменить в профиле.']})
     with transaction.atomic():
-        u = request.user; u.full_name = data['name']; u.email = data['email'].lower(); u.phone = data['phone']
+        u = request.user; u.full_name = data['name']; u.phone = data['phone']
         u.city = City.objects.get(name=data['city']); u.school_name = data.get('school', u.school_name); u.save()
         if u.role.name == 'center':
             center = services.own_center(u)
@@ -248,6 +261,7 @@ def me(request):
 
 
 @api_view(['POST'])
+@throttle_classes([PasswordChangeThrottle])
 def change_password(request):
     old, new = request.data.get('old_password', ''), request.data.get('new_password', '')
     if not isinstance(old, str) or not isinstance(new, str) or len(new) > 128: raise ValidationError('Некорректный пароль.')
@@ -454,3 +468,61 @@ def dictionary(request):
     return Response({'categories': list(Category.objects.order_by('id').values('id', 'name')),
         'cities': list(City.objects.order_by('id').values('id', 'name')),
         'languages': list(Language.objects.order_by('id').values('id', 'name'))})
+
+
+@api_view(['POST'])
+@throttle_classes([BillingThrottle])
+def application_payment(request, pk):
+    services.require_role(request.user, 'student')
+    return Response({'url': billing.start_checkout(request.user, pk)}, status=201)
+
+
+@api_view(['GET'])
+def billing_cards(request):
+    services.require_role(request.user, 'student')
+    return Response(billing.cards_overview(request.user))
+
+
+@api_view(['POST'])
+@throttle_classes([BillingThrottle])
+def billing_card_setup(request):
+    services.require_role(request.user, 'student')
+    return Response({'url': billing.start_card_setup(request.user)}, status=201)
+
+
+@api_view(['DELETE'])
+@throttle_classes([BillingThrottle])
+def billing_card_delete(request, pk):
+    services.require_role(request.user, 'student')
+    billing.delete_card(request.user, pk)
+    services.audit(request.user, 'card_detached', card_id=pk)
+    return Response({'ok': True})
+
+
+@csrf_exempt
+@require_POST
+def stripe_webhook(request):
+    """Stripe events. Only signature-verified events of the configured mode are processed."""
+    try:
+        environment = billing.current_environment()
+    except billing.PaymentsUnavailable:
+        return JsonResponse({'error': 'payments disabled'}, status=503)
+    secret = settings.STRIPE_WEBHOOK_SECRET
+    if not secret.startswith('whsec_'):
+        logger.error('STRIPE_WEBHOOK_SECRET is not configured')
+        return JsonResponse({'error': 'webhook not configured'}, status=503)
+    signature = request.META.get('HTTP_STRIPE_SIGNATURE', '')
+    try:
+        stripe.Webhook.construct_event(request.body, signature, secret)
+        event = json.loads(request.body)
+    except (ValueError, stripe.SignatureVerificationError):
+        return JsonResponse({'error': 'invalid signature'}, status=400)
+    if not isinstance(event, dict) or event.get('object') != 'event' or bool(event.get('livemode')) != (environment == 'live'):
+        logger.warning('Stripe event rejected: environment mismatch')
+        return JsonResponse({'error': 'wrong environment'}, status=400)
+    try:
+        result = billing.handle_event(event, environment)
+    except Exception:
+        logger.exception('Stripe event %s (%s) failed; Stripe will retry', event.get('id'), event.get('type'))
+        return JsonResponse({'error': 'processing failed'}, status=500)
+    return JsonResponse({'received': True, 'result': result})

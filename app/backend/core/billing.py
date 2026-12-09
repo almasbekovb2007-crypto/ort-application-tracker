@@ -1,0 +1,595 @@
+"""Stripe integration of ORT: one Customer per user, hosted card setup, Checkout, webhooks.
+
+Security rules applied throughout:
+* the secret key never leaves the server; the browser only receives Stripe-hosted URLs;
+* the Stripe Customer is always resolved from the database for the authenticated user,
+  never taken from the client;
+* every Stripe write uses an idempotency key derived from local row ids;
+* card data shown to users comes from Stripe via verified webhooks or server-side API
+  reads; PAN/CVC never pass through ORT;
+* nothing is logged except internal/Stripe object ids and error codes.
+"""
+import logging
+from decimal import Decimal, ROUND_HALF_UP
+
+import stripe
+from django.conf import settings
+from django.db import IntegrityError, transaction
+from django.shortcuts import get_object_or_404
+from rest_framework.exceptions import APIException, PermissionDenied
+
+from .errors import Conflict
+from .models import Application, CardSetup, Payment, PaymentCard, StripeCustomer, StripeWebhookEvent
+
+logger = logging.getLogger('core.billing')
+
+ZERO_DECIMAL_CURRENCIES = {'bif', 'clp', 'djf', 'gnf', 'jpy', 'kmf', 'krw', 'mga', 'pyg', 'rwf', 'ugx', 'vnd', 'vuv', 'xaf', 'xof', 'xpf'}
+
+
+class PaymentsUnavailable(APIException):
+    status_code = 503
+    default_detail = 'Онлайн-оплата сейчас недоступна. Попробуйте позже.'
+    default_code = 'payments_unavailable'
+
+
+class StripeTemporaryError(APIException):
+    status_code = 502
+    default_detail = 'Платёжный сервис временно недоступен. Повторите попытку позже.'
+    default_code = 'stripe_unavailable'
+
+
+# --- configuration -----------------------------------------------------------------
+
+def key_environment(key):
+    for prefix, environment in (('sk_test_', 'test'), ('rk_test_', 'test'), ('sk_live_', 'live'), ('rk_live_', 'live')):
+        if key.startswith(prefix):
+            return environment
+    return None
+
+
+def current_environment():
+    """Return 'test' or 'live' when Stripe may be used, otherwise raise PaymentsUnavailable.
+
+    The environment comes from the key itself, so a test Customer id can never be sent
+    with a live key (and vice versa): all lookups are filtered by this value.
+    """
+    key = settings.STRIPE_SECRET_KEY
+    environment = key_environment(key) if key else None
+    if environment is None:
+        raise PaymentsUnavailable()
+    if environment != settings.STRIPE_MODE:
+        logger.error('Stripe disabled: key mode does not match STRIPE_MODE=%s', settings.STRIPE_MODE)
+        raise PaymentsUnavailable()
+    if environment == 'live' and not settings.STRIPE_ALLOW_LIVE:
+        logger.error('Stripe disabled: live key configured without STRIPE_ALLOW_LIVE=1')
+        raise PaymentsUnavailable()
+    return environment
+
+
+def payments_enabled():
+    try:
+        current_environment()
+        return True
+    except PaymentsUnavailable:
+        return False
+
+
+_client_cache = {}
+
+
+def get_client():
+    """StripeClient v1 services bound to the configured secret key."""
+    key = settings.STRIPE_SECRET_KEY
+    if key not in _client_cache:
+        _client_cache.clear()
+        _client_cache[key] = stripe.StripeClient(
+            key, max_network_retries=2,
+            http_client=stripe.RequestsClient(timeout=settings.STRIPE_TIMEOUT_SECONDS))
+    return _client_cache[key].v1
+
+
+# --- helpers -----------------------------------------------------------------------
+
+def _v(obj, name):
+    """Read a field from a Stripe object or a webhook JSON dict."""
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def _id(value):
+    """Expandable Stripe field: either an id string or an object with an id."""
+    return value if isinstance(value, str) or value is None else _v(value, 'id')
+
+
+def _describe(error):
+    """Short, log-safe description of a Stripe error (class and code only)."""
+    code = getattr(error, 'code', None) or ''
+    return (type(error).__name__ + (': ' + code if code else ''))[:255]
+
+
+def _is_definitive(error):
+    """Stripe answered with a rejection, so nothing was created and a new key is safe."""
+    status = getattr(error, 'http_status', None)
+    return status is not None and 400 <= status < 500 and status not in (409, 429)
+
+
+def minor_units(amount, currency):
+    amount = Decimal(amount)
+    if currency.lower() in ZERO_DECIMAL_CURRENCIES:
+        return int(amount.quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+    return int((amount * 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+
+
+def _url(fragment):
+    return f'{settings.APP_BASE_URL}/#{fragment}'
+
+
+# --- customers ---------------------------------------------------------------------
+
+def _customer_row(user, environment):
+    row = StripeCustomer.objects.filter(user=user, environment=environment).first()
+    if row:
+        return row
+    try:
+        with transaction.atomic():
+            return StripeCustomer.objects.create(user=user, environment=environment)
+    except IntegrityError:
+        return StripeCustomer.objects.get(user=user, environment=environment)
+
+
+def queue_customer(user):
+    """Durable 'outbox' entry created together with the user (inside its transaction)."""
+    try:
+        environment = current_environment()
+    except PaymentsUnavailable:
+        return None
+    return _customer_row(user, environment)
+
+
+def ensure_customer(user):
+    """Return the active StripeCustomer of `user` for the current environment.
+
+    Safe to call any number of times, concurrently or after failures: the row lock
+    serialises callers and the idempotency key only changes after Stripe has
+    definitively rejected a request, so a lost response never produces a duplicate.
+    """
+    environment = current_environment()
+    if not user.email_verified:
+        raise PermissionDenied('Подтвердите электронную почту, чтобы пользоваться оплатой.')
+    row = _customer_row(user, environment)
+    if row.status == 'active':
+        return row
+    failure = None
+    with transaction.atomic():
+        row = StripeCustomer.objects.select_for_update().get(pk=row.pk)
+        if row.status == 'active':
+            return row
+        params = {'email': user.email, 'metadata': {'ort_user_id': str(user.pk), 'ort_environment': environment}}
+        if user.full_name:
+            params['name'] = user.full_name
+        try:
+            customer = get_client().customers.create(
+                params=params, options={'idempotency_key': f'ort-customer-{environment}-u{user.pk}-a{row.attempt}'})
+            if bool(_v(customer, 'livemode')) != (environment == 'live') or not str(_v(customer, 'id') or '').startswith('cus_'):
+                raise stripe.InvalidRequestError('Unexpected customer returned', None, code='environment_mismatch')
+        except stripe.StripeError as error:
+            failure = error
+            row.status = 'failed'
+            row.last_error = _describe(error)
+            if _is_definitive(error):
+                row.attempt += 1
+            row.save(update_fields=['status', 'last_error', 'attempt', 'updated_at'])
+        else:
+            row.stripe_customer_id = customer.id
+            row.status = 'active'
+            row.last_error = ''
+            row.save(update_fields=['stripe_customer_id', 'status', 'last_error', 'updated_at'])
+    if failure is not None:
+        logger.warning('Stripe customer creation failed for user %s (%s)', user.pk, row.last_error)
+        raise StripeTemporaryError()
+    logger.info('Stripe customer %s linked to user %s (%s)', row.stripe_customer_id, user.pk, environment)
+    return row
+
+
+def create_customer_after_registration(user):
+    """Best effort right after sign-up. Never raises: Stripe must not break registration."""
+    try:
+        return ensure_customer(user)
+    except (PaymentsUnavailable, StripeTemporaryError, PermissionDenied):
+        return None
+    except Exception:  # pragma: no cover - defensive, registration must succeed
+        logger.exception('Unexpected error while creating Stripe customer for user %s', user.pk)
+        return None
+
+
+def _confirm_remote_customer(row, user):
+    """Check in Stripe that the stored Customer still exists and belongs to `user`.
+
+    Returns False when it was deleted in the Dashboard (the row is reset for re-creation).
+    """
+    try:
+        remote = get_client().customers.retrieve(row.stripe_customer_id)
+    except stripe.StripeError as error:
+        if getattr(error, 'http_status', None) != 404:
+            raise StripeTemporaryError()
+        remote = {'deleted': True}
+    if _v(remote, 'deleted'):
+        StripeCustomer.objects.filter(pk=row.pk).update(
+            stripe_customer_id=None, status='pending', attempt=row.attempt + 1, last_error='customer_deleted_in_stripe')
+        logger.warning('Stripe customer of user %s was deleted remotely; it will be re-created', user.pk)
+        return False
+    owner = _v(_v(remote, 'metadata'), 'ort_user_id')
+    if owner != str(user.pk) or bool(_v(remote, 'livemode')) != (row.environment == 'live'):
+        logger.error('Stripe customer %s does not belong to user %s', row.stripe_customer_id, user.pk)
+        raise PermissionDenied('Платёжный профиль не прошёл проверку. Обратитесь в поддержку.')
+    return True
+
+
+def customer_for_user(user):
+    """Active customer of the user after a remote ownership check."""
+    row = ensure_customer(user)
+    if not _confirm_remote_customer(row, user):
+        row = ensure_customer(user)
+    if row.user_id != user.pk:  # defensive: never use another user's customer
+        raise PermissionDenied('Недостаточно прав для этого действия.')
+    return row
+
+
+# --- cards -------------------------------------------------------------------------
+
+def card_payload(card):
+    return {'id': card.id, 'brand': card.brand, 'last4': card.last4, 'expMonth': card.exp_month, 'expYear': card.exp_year}
+
+
+def cards_overview(user):
+    """Saved cards of the current user only. Creates the Customer lazily for old accounts."""
+    if not payments_enabled():
+        return {'enabled': False, 'cards': [], 'setup': None, 'customer': None}
+    environment = current_environment()
+    try:
+        row = ensure_customer(user)
+    except StripeTemporaryError:
+        row = StripeCustomer.objects.filter(user=user, environment=environment).first()
+    cards = PaymentCard.objects.filter(customer__user=user, customer__environment=environment, status='active').order_by('-created_at', '-id')
+    setup = CardSetup.objects.filter(customer__user=user, customer__environment=environment).order_by('-created_at', '-id').first()
+    return {'enabled': True, 'environment': environment,
+            'customer': row.status if row else 'pending',
+            'cards': [card_payload(card) for card in cards],
+            'setup': {'id': setup.id, 'status': setup.status, 'error': setup.error_message, 'created': setup.created_at.isoformat()} if setup else None}
+
+
+def start_card_setup(user):
+    """Create a Stripe-hosted Checkout Session in setup mode for the user's own Customer."""
+    row = customer_for_user(user)
+    environment = row.environment
+    setup = CardSetup.objects.create(customer=row)
+    metadata = {'ort_user_id': str(user.pk), 'ort_card_setup_id': str(setup.pk), 'ort_environment': environment}
+    try:
+        session = get_client().checkout.sessions.create(params={
+            'mode': 'setup',
+            'customer': row.stripe_customer_id,
+            'payment_method_types': ['card'],
+            'client_reference_id': f'card-setup-{setup.pk}',
+            'metadata': metadata,
+            'setup_intent_data': {'metadata': metadata},
+            'success_url': _url('/dashboard/student/cards?setup=done'),
+            'cancel_url': _url('/dashboard/student/cards?setup=cancelled'),
+        }, options={'idempotency_key': f'ort-card-setup-{environment}-{setup.pk}'})
+    except stripe.StripeError as error:
+        setup.status = 'failed'
+        setup.error_message = _describe(error)
+        setup.save(update_fields=['status', 'error_message', 'updated_at'])
+        logger.warning('Card setup session failed for user %s (%s)', user.pk, setup.error_message)
+        raise StripeTemporaryError()
+    setup.checkout_session_id = session.id
+    setup.save(update_fields=['checkout_session_id', 'updated_at'])
+    return session.url
+
+
+def delete_card(user, card_id):
+    """Detach a saved card. Only cards of the user's own Customer are reachable."""
+    environment = current_environment()
+    card = get_object_or_404(PaymentCard.objects.select_related('customer'), pk=card_id,
+                             customer__user=user, customer__environment=environment, status='active')
+    client = get_client()
+    try:
+        method = client.payment_methods.retrieve(card.stripe_payment_method_id)
+    except stripe.StripeError as error:
+        if getattr(error, 'http_status', None) == 404:
+            method = None
+        else:
+            raise StripeTemporaryError()
+    owner = _id(_v(method, 'customer'))
+    if owner and owner != card.customer.stripe_customer_id:
+        logger.error('Payment method %s is attached to another customer; refusing to detach', card.stripe_payment_method_id)
+        raise PermissionDenied('Недостаточно прав для этого действия.')
+    if owner:
+        try:
+            client.payment_methods.detach(card.stripe_payment_method_id,
+                                          options={'idempotency_key': f'ort-detach-{environment}-{card.pk}'})
+        except stripe.StripeError:
+            raise StripeTemporaryError()
+    card.status = 'detached'
+    card.save(update_fields=['status', 'updated_at'])
+    return card
+
+
+def _upsert_card(customer, method):
+    """Store display data of a card PaymentMethod that Stripe reports attached to `customer`."""
+    if _id(_v(method, 'customer')) != customer.stripe_customer_id or _v(method, 'type') != 'card':
+        return None
+    method_id = _v(method, 'id')
+    existing = PaymentCard.objects.select_for_update().filter(stripe_payment_method_id=method_id).first()
+    if existing and existing.customer_id != customer.pk:
+        logger.error('Payment method %s already linked to another customer; ignored', method_id)
+        return None
+    card = _v(method, 'card')
+    values = {'brand': str(_v(card, 'brand') or '')[:30], 'last4': str(_v(card, 'last4') or '')[:4],
+              'exp_month': _v(card, 'exp_month'), 'exp_year': _v(card, 'exp_year'), 'status': 'active'}
+    if existing:
+        for key, value in values.items():
+            setattr(existing, key, value)
+        existing.save()
+        return existing
+    return PaymentCard.objects.create(customer=customer, stripe_payment_method_id=method_id, **values)
+
+
+# --- payments ----------------------------------------------------------------------
+
+def start_checkout(user, application_id):
+    """Checkout Session for an accepted application of `user`, bound to the user's Customer.
+
+    Owner, amount and currency are taken from the database; nothing from the client is
+    trusted except the application id, which must belong to the authenticated user.
+    """
+    environment = current_environment()
+    application = get_object_or_404(Application.objects.select_related('cohort__course'), pk=application_id, student=user)
+    if application.status != 'accepted':
+        raise Conflict('Оплата доступна после принятия заявки учебным центром.')
+    amount = application.price_snapshot
+    if amount <= 0:
+        raise Conflict('Для этой заявки оплата не требуется.')
+    currency = settings.STRIPE_CURRENCY
+    row = customer_for_user(user)
+    client = get_client()
+    try:
+        with transaction.atomic():
+            Payment.objects.get_or_create(application=application, defaults={
+                'user': user, 'amount': amount, 'currency': currency.upper(),
+                'idempotency_key': f'ort-payment-{application.pk}'})
+    except IntegrityError:
+        pass
+    with transaction.atomic():
+        payment = Payment.objects.select_for_update().get(application=application)
+        if payment.user_id not in (None, user.pk):
+            raise PermissionDenied('Недостаточно прав для этого действия.')
+        if payment.status == 'succeeded':
+            raise Conflict('Эта заявка уже оплачена.')
+        reusable = (payment.checkout_session_id and payment.environment == environment
+                    and payment.stripe_customer_id == row.pk and payment.amount == amount
+                    and payment.currency == currency.upper())
+        if reusable:
+            try:
+                session = client.checkout.sessions.retrieve(payment.checkout_session_id)
+            except stripe.StripeError:
+                session = None
+            if session is not None and _v(session, 'status') == 'open' and _id(_v(session, 'customer')) == row.stripe_customer_id:
+                return _v(session, 'url')
+        payment.user = user
+        payment.stripe_customer = row
+        payment.environment = environment
+        payment.amount = amount
+        payment.currency = currency.upper()
+        metadata = {'ort_payment_id': str(payment.pk), 'ort_user_id': str(user.pk),
+                    'ort_application_id': str(application.pk), 'ort_environment': environment}
+        course = application.cohort.course
+        try:
+            session = client.checkout.sessions.create(params={
+                'mode': 'payment',
+                'customer': row.stripe_customer_id,
+                'client_reference_id': f'payment-{payment.pk}',
+                'line_items': [{'quantity': 1, 'price_data': {
+                    'currency': currency, 'unit_amount': minor_units(amount, currency),
+                    'product_data': {'name': f'{course.title} — {application.cohort.name}'[:250]}}}],
+                'metadata': metadata,
+                'payment_intent_data': {'metadata': metadata},
+                'success_url': _url('/dashboard/student/applications?payment=done'),
+                'cancel_url': _url('/dashboard/student/applications?payment=cancelled'),
+            }, options={'idempotency_key': f'ort-checkout-{environment}-p{payment.pk}-a{payment.attempt}'})
+        except stripe.StripeError as error:
+            if _is_definitive(error):
+                payment.attempt += 1
+            payment.failure_message = _describe(error)
+            payment.save()
+            failure = error
+        else:
+            failure = None
+            payment.checkout_session_id = session.id
+            payment.attempt += 1
+            payment.status = 'pending'
+            payment.failure_message = ''
+            payment.save()
+    if failure is not None:
+        logger.warning('Checkout session failed for payment %s (%s)', payment.pk, payment.failure_message)
+        raise StripeTemporaryError()
+    return session.url
+
+
+def payment_status(application):
+    payment = getattr(application, 'payment', None)
+    if application.status != 'accepted' or application.price_snapshot <= 0:
+        return 'not-required'
+    if payment is None:
+        return 'unpaid'
+    return {'succeeded': 'paid', 'failed': 'payment-failed'}.get(payment.status, 'payment-pending' if payment.checkout_session_id else 'unpaid')
+
+
+# --- webhooks ----------------------------------------------------------------------
+
+def _known_customer(customer_id, environment):
+    if not customer_id:
+        return None
+    return StripeCustomer.objects.filter(environment=environment, stripe_customer_id=customer_id, status='active').first()
+
+
+def _metadata_matches(obj, customer):
+    owner = _v(_v(obj, 'metadata') or {}, 'ort_user_id')
+    if owner and owner != str(customer.user_id):
+        logger.error('Stripe object %s: metadata user does not match customer owner', _v(obj, 'id'))
+        return False
+    return True
+
+
+def _setup_for(obj, customer):
+    setup_id = _v(_v(obj, 'metadata') or {}, 'ort_card_setup_id')
+    setup = None
+    if setup_id and str(setup_id).isdigit():
+        setup = CardSetup.objects.select_for_update().filter(pk=int(setup_id), customer=customer).first()
+    return setup or CardSetup.objects.select_for_update().filter(setup_intent_id=_v(obj, 'id'), customer=customer).first()
+
+
+def on_setup_intent_succeeded(intent, environment):
+    customer = _known_customer(_id(_v(intent, 'customer')), environment)
+    if customer is None or not _metadata_matches(intent, customer):
+        return
+    method_id = _id(_v(intent, 'payment_method'))
+    if method_id:
+        try:
+            method = get_client().payment_methods.retrieve(method_id)
+        except stripe.StripeError:
+            raise StripeTemporaryError()  # webhook answers 500, Stripe retries later
+        _upsert_card(customer, method)
+    setup = _setup_for(intent, customer)
+    if setup:
+        setup.status = 'succeeded'
+        setup.setup_intent_id = _v(intent, 'id')
+        setup.error_message = ''
+        setup.save(update_fields=['status', 'setup_intent_id', 'error_message', 'updated_at'])
+
+
+def on_setup_intent_failed(intent, environment):
+    customer = _known_customer(_id(_v(intent, 'customer')), environment)
+    if customer is None or not _metadata_matches(intent, customer):
+        return
+    setup = _setup_for(intent, customer)
+    if setup and setup.status != 'succeeded':
+        error = _v(intent, 'last_setup_error')
+        setup.status = 'failed'
+        setup.setup_intent_id = _v(intent, 'id')
+        setup.error_message = str(_v(error, 'code') or _v(error, 'decline_code') or 'setup_failed')[:255]
+        setup.save(update_fields=['status', 'setup_intent_id', 'error_message', 'updated_at'])
+
+
+def on_payment_method_attached(method, environment):
+    customer = _known_customer(_id(_v(method, 'customer')), environment)
+    if customer is not None:
+        _upsert_card(customer, method)
+
+
+def on_payment_method_detached(method, environment):
+    PaymentCard.objects.filter(stripe_payment_method_id=_v(method, 'id'), customer__environment=environment).update(status='detached')
+
+
+def _mark_paid(payment, transaction_id):
+    if payment.status == 'succeeded':
+        return
+    payment.status = 'succeeded'
+    payment.failure_message = ''
+    if transaction_id:
+        payment.provider_transaction_id = transaction_id
+    payment.save()
+    from .services import notify
+    notify(payment.user, 'Оплата получена', f'{payment.application.cohort.course.title}: оплата подтверждена.')
+
+
+def _payment_matches(payment, obj, customer_id, amount, currency, environment):
+    meta_payment = _v(_v(obj, 'metadata') or {}, 'ort_payment_id')
+    checks = [payment.environment == environment,
+              payment.stripe_customer is not None and payment.stripe_customer.stripe_customer_id == customer_id,
+              meta_payment == str(payment.pk),
+              amount == minor_units(payment.amount, payment.currency),
+              str(currency or '').lower() == payment.currency.lower()]
+    if not all(checks):
+        logger.error('Stripe object %s does not match payment %s; ignored', _v(obj, 'id'), payment.pk)
+        return False
+    return True
+
+
+def on_checkout_completed(session, environment):
+    customer = _known_customer(_id(_v(session, 'customer')), environment)
+    if customer is None or not _metadata_matches(session, customer):
+        return
+    if _v(session, 'mode') == 'setup':
+        setup = CardSetup.objects.select_for_update().filter(checkout_session_id=_v(session, 'id'), customer=customer).first()
+        intent_id = _id(_v(session, 'setup_intent'))
+        if setup and intent_id and not setup.setup_intent_id:
+            setup.setup_intent_id = intent_id
+            setup.save(update_fields=['setup_intent_id', 'updated_at'])
+        return
+    payment = Payment.objects.select_for_update().select_related('stripe_customer', 'application__cohort__course', 'user').filter(
+        checkout_session_id=_v(session, 'id')).first()
+    if payment is None or not _payment_matches(payment, session, customer.stripe_customer_id,
+                                               _v(session, 'amount_total'), _v(session, 'currency'), environment):
+        return
+    if _v(session, 'payment_status') == 'paid':
+        _mark_paid(payment, _id(_v(session, 'payment_intent')))
+
+
+def _payment_for_intent(intent):
+    payment_id = _v(_v(intent, 'metadata') or {}, 'ort_payment_id')
+    if not payment_id or not str(payment_id).isdigit():
+        return None
+    return Payment.objects.select_for_update().select_related('stripe_customer', 'application__cohort__course', 'user').filter(pk=int(payment_id)).first()
+
+
+def on_payment_intent_succeeded(intent, environment):
+    payment = _payment_for_intent(intent)
+    customer_id = _id(_v(intent, 'customer'))
+    if payment is None or _known_customer(customer_id, environment) is None:
+        return
+    if _payment_matches(payment, intent, customer_id, _v(intent, 'amount_received') or _v(intent, 'amount'), _v(intent, 'currency'), environment):
+        _mark_paid(payment, _v(intent, 'id'))
+
+
+def on_payment_intent_failed(intent, environment):
+    payment = _payment_for_intent(intent)
+    customer_id = _id(_v(intent, 'customer'))
+    if payment is None or _known_customer(customer_id, environment) is None or payment.status == 'succeeded':
+        return
+    if _payment_matches(payment, intent, customer_id, _v(intent, 'amount'), _v(intent, 'currency'), environment):
+        error = _v(intent, 'last_payment_error')
+        payment.status = 'failed'
+        payment.failure_message = str(_v(error, 'decline_code') or _v(error, 'code') or 'payment_failed')[:255]
+        payment.save(update_fields=['status', 'failure_message', 'updated_at'])
+
+
+HANDLERS = {
+    'setup_intent.succeeded': on_setup_intent_succeeded,
+    'setup_intent.setup_failed': on_setup_intent_failed,
+    'payment_method.attached': on_payment_method_attached,
+    'payment_method.detached': on_payment_method_detached,
+    'checkout.session.completed': on_checkout_completed,
+    'payment_intent.succeeded': on_payment_intent_succeeded,
+    'payment_intent.payment_failed': on_payment_intent_failed,
+}
+
+
+def handle_event(event, environment):
+    """Process a verified event exactly once. Returns 'processed' or 'duplicate'.
+
+    The event id is stored in the same transaction as the handler's changes, so a
+    failure rolls both back and Stripe's retry is processed again.
+    """
+    with transaction.atomic():
+        try:
+            with transaction.atomic():
+                StripeWebhookEvent.objects.create(event_id=event['id'], event_type=event['type'], environment=environment)
+        except IntegrityError:
+            return 'duplicate'
+        handler = HANDLERS.get(event['type'])
+        if handler:
+            handler(event['data']['object'], environment)
+    return 'processed'

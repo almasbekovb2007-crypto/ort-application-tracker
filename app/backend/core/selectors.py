@@ -1,4 +1,5 @@
 from django.db.models import Avg, Count, Q
+from .billing import payment_status, payments_enabled
 from .models import (Application, AuditLog, Category, Center, City, Cohort, Course,
     Language, Notification, Review, Teacher, TrialRegistration, TrialTest, User)
 
@@ -56,8 +57,8 @@ def bootstrap(user):
     elif role == 'center': applications = Application.objects.filter(cohort__center=own_center)
     apps = [{'id': a.id, 'userId': a.student_id, 'cohortId': a.cohort_id, 'courseId': a.cohort.course_id,
         'centerId': a.cohort.center_id, 'name': a.contact_name, 'phone': a.contact_phone, 'comment': a.comment,
-        'status': a.status, 'reason': a.decision_reason, 'price': str(a.price_snapshot), 'fee': 0, 'payment': 'not-required',
-        'created': a.created_at.isoformat()} for a in applications.select_related('cohort').order_by('id')]
+        'status': a.status, 'reason': a.decision_reason, 'price': str(a.price_snapshot), 'fee': 0, 'payment': payment_status(a),
+        'created': a.created_at.isoformat()} for a in applications.select_related('cohort', 'payment').order_by('id')]
     reviews = Review.objects.filter(moderation_status='approved', application__cohort__course_id__in=ids)
     if role == 'admin': reviews = Review.objects.all()
     elif role == 'student': reviews = Review.objects.filter(Q(moderation_status='approved', application__cohort__course_id__in=ids) | Q(application__student=user))
@@ -91,6 +92,7 @@ def bootstrap(user):
             'cities': list(City.objects.order_by('id').values_list('name', flat=True)),
             'languages': list(Language.objects.order_by('id').values_list('name', flat=True)),
             'favorites': [],
+            'paymentsEnabled': payments_enabled(),
             'logs': [{'id': l.id, 'actor': l.user.full_name if l.user else 'Система', 'action': l.action,
                 'details': ', '.join(f'{k}: {v}' for k, v in l.details.items()), 'date': l.created_at.isoformat()} for l in logs],
             'notifications': [{'id': n.id, 'title': n.title, 'message': n.message, 'read': n.is_read, 'date': n.created_at.isoformat()}

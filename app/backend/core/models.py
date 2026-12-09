@@ -191,16 +191,94 @@ class Application(models.Model):
         indexes = [models.Index(fields=['cohort', 'status']), models.Index(fields=['student', 'created_at'])]
 
 
+STRIPE_ENVIRONMENTS = [('test', 'Test mode'), ('live', 'Live mode')]
+
+
+class StripeCustomer(models.Model):
+    """One Stripe Customer per ORT user per Stripe environment (test/live).
+
+    A row in status 'pending'/'failed' is the durable outbox entry for creation:
+    it is retried lazily on first billing access or by `manage.py sync_stripe_customers`.
+    PROTECT keeps a user with Stripe data from being hard-deleted silently.
+    """
+    STATUS = [('pending', 'Ожидает создания'), ('active', 'Создан'), ('failed', 'Ошибка, будет повторено')]
+    user = models.ForeignKey(User, on_delete=models.PROTECT, related_name='stripe_customers')
+    environment = models.CharField(max_length=4, choices=STRIPE_ENVIRONMENTS)
+    stripe_customer_id = models.CharField(max_length=255, null=True, blank=True)
+    status = models.CharField(max_length=10, choices=STATUS, default='pending')
+    # Bumped only after a definitive Stripe rejection; the idempotency key includes it,
+    # so an ambiguous network failure is retried with the *same* key (no duplicates).
+    attempt = models.PositiveIntegerField(default=0)
+    last_error = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+    class Meta:
+        db_table = 'stripe_customers'
+        constraints = [
+            models.UniqueConstraint(fields=['user', 'environment'], name='stripe_customer_user_env_unique'),
+            models.UniqueConstraint(fields=['environment', 'stripe_customer_id'], condition=Q(stripe_customer_id__isnull=False), name='stripe_customer_id_env_unique'),
+            models.CheckConstraint(condition=Q(status='active', stripe_customer_id__isnull=False) | ~Q(status='active'), name='stripe_customer_active_has_id'),
+        ]
+
+
+class CardSetup(models.Model):
+    """A Stripe-hosted card setup attempt (Checkout in setup mode)."""
+    STATUS = [('pending', 'Ожидает подтверждения'), ('succeeded', 'Карта привязана'), ('failed', 'Ошибка привязки')]
+    customer = models.ForeignKey(StripeCustomer, on_delete=models.PROTECT, related_name='card_setups')
+    checkout_session_id = models.CharField(max_length=255, null=True, unique=True)
+    setup_intent_id = models.CharField(max_length=255, null=True, unique=True)
+    status = models.CharField(max_length=10, choices=STATUS, default='pending')
+    error_message = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+    class Meta: db_table = 'card_setups'
+
+
+class PaymentCard(models.Model):
+    """Display-only card data confirmed by verified webhooks. No PAN/CVC is ever stored."""
+    customer = models.ForeignKey(StripeCustomer, on_delete=models.PROTECT, related_name='cards')
+    stripe_payment_method_id = models.CharField(max_length=255, unique=True)
+    brand = models.CharField(max_length=30, blank=True)
+    last4 = models.CharField(max_length=4, blank=True)
+    exp_month = models.PositiveSmallIntegerField(null=True)
+    exp_year = models.PositiveSmallIntegerField(null=True)
+    status = models.CharField(max_length=10, choices=[('active', 'Активна'), ('detached', 'Удалена')], default='active')
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+    class Meta:
+        db_table = 'payment_cards'
+        indexes = [models.Index(fields=['customer', 'status'])]
+
+
+class StripeWebhookEvent(models.Model):
+    """Processed Stripe event ids; the unique key makes webhook handling exactly-once."""
+    event_id = models.CharField(max_length=255, unique=True)
+    event_type = models.CharField(max_length=100)
+    environment = models.CharField(max_length=4, choices=STRIPE_ENVIRONMENTS)
+    processed_at = models.DateTimeField(default=timezone.now)
+    class Meta: db_table = 'stripe_webhook_events'
+
+
 class Payment(models.Model):
-    """Schema compatibility only. Payments are intentionally not implemented."""
+    """Online payment of an accepted application through Stripe Checkout."""
+    STATUS = [('pending', 'Ожидает оплаты'), ('succeeded', 'Оплачено'), ('failed', 'Ошибка оплаты')]
     application = models.OneToOneField(Application, on_delete=models.PROTECT)
+    user = models.ForeignKey(User, null=True, on_delete=models.PROTECT, related_name='payments')
+    stripe_customer = models.ForeignKey(StripeCustomer, null=True, on_delete=models.PROTECT, related_name='payments')
+    environment = models.CharField(max_length=4, choices=STRIPE_ENVIRONMENTS, blank=True)
     amount = models.DecimalField(max_digits=12, decimal_places=2)
     currency = models.CharField(max_length=3, default='KGS')
-    status = models.CharField(max_length=20, default='pending')
+    status = models.CharField(max_length=20, choices=STATUS, default='pending')
     idempotency_key = models.CharField(max_length=100, unique=True)
+    attempt = models.PositiveIntegerField(default=0)
+    checkout_session_id = models.CharField(max_length=255, null=True, unique=True)
     provider_transaction_id = models.CharField(max_length=150, null=True, unique=True)
+    failure_message = models.CharField(max_length=255, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
-    class Meta: db_table = 'payments'
+    updated_at = models.DateTimeField(auto_now=True)
+    class Meta:
+        db_table = 'payments'
+        constraints = [models.CheckConstraint(condition=Q(amount__gt=0), name='payment_amount_positive')]
 
 
 class TrialTest(models.Model):
