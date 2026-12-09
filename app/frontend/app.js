@@ -299,8 +299,47 @@
   function authModal(role = 'student', register = false) {
     authRole = role;
     const callback = afterLogin;
-    openModal(`<span class="eyebrow">ТВОЙ КУРС НАЧИНАЕТСЯ ЗДЕСЬ</span><h2 id="modal-title">${register ? 'Создать аккаунт' : 'Войти в аккаунт'}</h2><p>${register ? 'Выберите роль и заполните данные. Новый центр проходит проверку администратора.' : 'Введите почту и пароль. Кабинет откроется в соответствии с вашей ролью.'}</p><form id="auth-form" data-register="${register}">${register ? `<fieldset class="role-picker"><legend>Я регистрируюсь как</legend><label><input type="radio" name="role" value="student" ${role !== 'center' ? 'checked' : ''}>Абитуриент</label><label><input type="radio" name="role" value="center" ${role === 'center' ? 'checked' : ''}>Учебный центр</label></fieldset><label>Имя и фамилия / название центра<input name="name" autocomplete="name" required maxlength="150"></label><label>Телефон<input name="phone" type="tel" autocomplete="tel" required pattern="[+0-9 ()-]{9,20}" placeholder="+996 555 123 456"></label>` : ''}<label>Электронная почта<input name="email" type="email" autocomplete="email" required maxlength="254" placeholder="name@example.com"></label><label>Пароль<input name="password" type="password" autocomplete="${register ? 'new-password' : 'current-password'}" required ${register ? 'minlength="10"' : ''} maxlength="128"></label>${register ? '<label>Повторите пароль<input name="password2" type="password" autocomplete="new-password" minlength="10" maxlength="128" required></label><p class="filter-caption">Пароль — не менее 10 символов. Не используйте распространённые слова и свою почту.</p>' : '<button type="button" class="text-link auth-forgot" data-action="forgot-password">Забыли пароль?</button>'}<div class="form-error" role="alert"></div><button class="btn btn-green btn-wide" type="submit">${register ? 'Зарегистрироваться' : 'Войти'}</button></form><div class="text-center spacer-top"><button class="text-link" data-action="auth-mode" data-register="${!register}" data-role="${role}">${register ? 'Уже есть аккаунт? Войти' : 'Нет аккаунта? Зарегистрироваться'}</button></div>`);
+    openModal(`<span class="eyebrow">ТВОЙ КУРС НАЧИНАЕТСЯ ЗДЕСЬ</span><h2 id="modal-title">${register ? 'Создать аккаунт' : 'Войти в аккаунт'}</h2><p>${register ? 'Выберите роль и заполните данные. Новый центр проходит проверку администратора.' : 'Введите почту и пароль. Кабинет откроется в соответствии с вашей ролью.'}</p><form id="auth-form" data-register="${register}">${register ? `<fieldset class="role-picker"><legend>Я регистрируюсь как</legend><label><input type="radio" name="role" value="student" ${role !== 'center' ? 'checked' : ''}>Абитуриент</label><label><input type="radio" name="role" value="center" ${role === 'center' ? 'checked' : ''}>Учебный центр</label></fieldset><label>Имя и фамилия / название центра<input name="name" autocomplete="name" required maxlength="150"></label><label>Телефон<input name="phone" type="tel" autocomplete="tel" required pattern="[+0-9 ()-]{9,20}" placeholder="+996 555 123 456"></label>` : ''}<label>Электронная почта<input name="email" type="email" autocomplete="email" required maxlength="254" placeholder="name@example.com"></label><label>Пароль<input name="password" type="password" autocomplete="${register ? 'new-password' : 'current-password'}" required ${register ? 'minlength="10"' : ''} maxlength="128"></label>${register ? '<label>Повторите пароль<input name="password2" type="password" autocomplete="new-password" minlength="10" maxlength="128" required></label><p class="filter-caption">Пароль — не менее 10 символов. Не используйте распространённые слова и свою почту.</p>' : '<button type="button" class="text-link auth-forgot" data-action="forgot-password">Забыли пароль?</button>'}<div class="form-error" role="alert"></div><button class="btn btn-green btn-wide" type="submit">${register ? 'Зарегистрироваться' : 'Войти'}</button></form>${db?.googleAuth ? googleButton(register) : ''}<div class="text-center spacer-top"><button class="text-link" data-action="auth-mode" data-register="${!register}" data-role="${role}">${register ? 'Уже есть аккаунт? Войти' : 'Нет аккаунта? Зарегистрироваться'}</button></div>`);
     afterLogin = callback;
+  }
+
+  const GOOGLE_LABEL = 'Продолжить с Google';
+  const GOOGLE_MESSAGES = {
+    'google-ok': 'Вы вошли через Google.',
+    'google-cancelled': 'Вход через Google отменён.',
+    'google-unverified': 'Google не подтвердил эту почту. Войдите по почте и паролю или выберите другой аккаунт Google.',
+    'google-use-password': 'Аккаунт с этой почтой уже есть. Войдите по почте и паролю.',
+    'google-conflict': 'Этот аккаунт уже связан с другим аккаунтом Google. Войдите по почте и паролю.',
+    'google-blocked': 'Доступ к аккаунту заблокирован.',
+    'google-expired': 'Время входа через Google истекло. Попробуйте ещё раз.',
+    'google-error': 'Не удалось войти через Google. Попробуйте ещё раз или войдите по почте и паролю.'
+  };
+  function googleButton(register) {
+    return `<div class="auth-divider" aria-hidden="true"><span>или</span></div><button type="button" class="btn btn-google btn-wide" data-action="google-auth" data-register="${register}"><svg viewBox="0 0 48 48" width="18" height="18" aria-hidden="true" focusable="false"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg><span>${GOOGLE_LABEL}</span></button><div class="form-error google-error" role="alert"></div>`;
+  }
+  async function startGoogleAuth(element) {
+    if (element.dataset.redirecting) return;
+    const register = element.dataset.register === 'true';
+    const role = register ? ($('#auth-form [name="role"]:checked')?.value || authRole) : 'student';
+    const label = element.querySelector('span'), box = $('.google-error');
+    if (box) box.textContent = '';
+    label.textContent = 'Переходим в Google…'; element.setAttribute('aria-busy', 'true');
+    try {
+      const result = await api('auth/google/start/', 'POST', { intent: register ? 'register' : 'login', role });
+      if (!result.url || !result.url.startsWith('https://accounts.google.com/')) throw new Error(GOOGLE_MESSAGES['google-error']);
+      element.dataset.redirecting = '1';
+      location.assign(result.url);
+    } catch (error) {
+      label.textContent = GOOGLE_LABEL; element.removeAttribute('aria-busy');
+      if (box) box.textContent = error.message; else toast(error.message);
+    }
+  }
+  function googleAuthNotice() {
+    const code = new URLSearchParams(location.search).get('auth');
+    if (!code) return;
+    history.replaceState(null, '', location.pathname + location.hash);
+    toast(GOOGLE_MESSAGES[code] || GOOGLE_MESSAGES['google-error']);
+    if (code !== 'google-ok' && code !== 'google-cancelled' && !session) authModal('student');
   }
 
   function emailCodeModal(email, purpose, message) {
@@ -415,6 +454,7 @@
         else { afterLogin=null; authModal(role); }
       }
       else if (action === 'auth-mode') authModal(role,element.dataset.register === 'true');
+      else if (action === 'google-auth') await startGoogleAuth(element);
       else if (action === 'forgot-password') {
         const email=element.dataset.email || $('#auth-form [name="email"]')?.value.trim();
         if(!email){const box=$('#auth-form .form-error');if(box)box.textContent='Сначала укажите электронную почту.';else toast('Сначала укажите электронную почту.');}
@@ -562,6 +602,10 @@
   $('#modal').addEventListener('cancel', event => {
     if (registrationIsOpen()) event.preventDefault();
   });
+  window.addEventListener('pageshow', event => {
+    if (!event.persisted) return;
+    document.querySelectorAll('[data-action="google-auth"]').forEach(button => { delete button.dataset.redirecting; button.removeAttribute('aria-busy'); button.disabled = false; const label = button.querySelector('span'); if (label) label.textContent = GOOGLE_LABEL; });
+  });
   $('#modal').addEventListener('close',()=>{clearEmailCodeTimer();afterLogin=null;});
   window.addEventListener('hashchange', async () => {
     if (!registrationIsOpen()) closeModal();
@@ -574,5 +618,5 @@
     } catch (error) { toast(error.message); }
   });
   $('#main').innerHTML='<div class="container loading" role="status">Загружаем курсы…</div>';
-  api('auth/csrf/').then(refresh).catch(error=>{$('#main').innerHTML=`<div class="container section"><div class="empty-state"><h1>Нет связи с сервером</h1><p>${escape(error.message)}</p><button class="btn btn-green" data-action="retry">Повторить</button></div></div>`;});
+  api('auth/csrf/').then(refresh).then(googleAuthNotice).catch(error=>{$('#main').innerHTML=`<div class="container section"><div class="empty-state"><h1>Нет связи с сервером</h1><p>${escape(error.message)}</p><button class="btn btn-green" data-action="retry">Повторить</button></div></div>`;});
 })();

@@ -1,5 +1,6 @@
 from django.db.models import Avg, Count, Q
 from .billing import payment_status, payments_enabled
+from .google_auth import enabled as google_enabled
 from .models import (Application, AuditLog, Category, Center, City, Cohort, Course,
     Language, Notification, Review, Teacher, TrialRegistration, TrialTest, User)
 
@@ -93,6 +94,7 @@ def bootstrap(user):
             'languages': list(Language.objects.order_by('id').values_list('name', flat=True)),
             'favorites': [],
             'paymentsEnabled': payments_enabled(),
+            'googleAuth': google_enabled(),
             'logs': [{'id': l.id, 'actor': l.user.full_name if l.user else 'Система', 'action': l.action,
                 'details': ', '.join(f'{k}: {v}' for k, v in l.details.items()), 'date': l.created_at.isoformat()} for l in logs],
             'notifications': [{'id': n.id, 'title': n.title, 'message': n.message, 'read': n.is_read, 'date': n.created_at.isoformat()}

@@ -11,6 +11,8 @@ urlpatterns = [
     path('api/v1/auth/password-reset/verify-code/', views.auth_password_reset_verify_code),
     path('api/v1/auth/password-reset/', views.auth_password_reset),
     path('api/v1/auth/logout/', views.auth_logout),
+    path('api/v1/auth/google/start/', views.auth_google_start),
+    path('api/v1/auth/google/callback/', views.auth_google_callback),
     path('api/v1/auth/password/', views.change_password),
     path('api/v1/bootstrap/', views.bootstrap),
     path('api/v1/me/', views.me),

@@ -13,3 +13,9 @@ urllib3==2.8.0
 certifi==2026.11.20
 charset-normalizer==3.5.3
 idna==3.21
+google-auth==2.63.4
+cryptography==51.0.1
+cffi==2.1.1
+pycparser==3.12
+pyasn1==0.6.5
+pyasn1_modules==0.4.2

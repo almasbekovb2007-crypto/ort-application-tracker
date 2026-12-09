@@ -54,13 +54,15 @@ CSRF_FAILURE_VIEW = 'core.views.csrf_failure'
 SECURE_CONTENT_TYPE_NOSNIFF = True
 X_FRAME_OPTIONS = 'DENY'
 SESSION_COOKIE_AGE = 60 * 60 * 12
+# Sliding expiry: every request renews the 12-hour window of an active session.
+SESSION_SAVE_EVERY_REQUEST = True
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': ['rest_framework.authentication.SessionAuthentication'],
     'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.IsAuthenticated'],
     'DEFAULT_RENDERER_CLASSES': ['rest_framework.renderers.JSONRenderer'],
     'EXCEPTION_HANDLER': 'core.errors.api_exception_handler',
     'DEFAULT_THROTTLE_RATES': {'login': '30/hour', 'register': '10/hour', 'email_code': '10/hour',
-        'password_change': '10/hour', 'billing': '60/hour'},
+        'password_change': '10/hour', 'billing': '60/hour', 'google_start': '60/hour'},
     # Nginx overwrites X-Forwarded-For with the client address; without this every
     # anonymous throttle was keyed on the proxy IP and shared by all visitors.
     'NUM_PROXIES': int(os.getenv('NUM_PROXIES', '1')),
@@ -75,6 +77,12 @@ STRIPE_ALLOW_LIVE = os.getenv('STRIPE_ALLOW_LIVE', '0') == '1'
 STRIPE_CURRENCY = os.getenv('STRIPE_CURRENCY', 'kgs').lower()
 STRIPE_TIMEOUT_SECONDS = float(os.getenv('STRIPE_TIMEOUT_SECONDS', '10'))
 APP_BASE_URL = os.getenv('APP_BASE_URL', 'http://localhost:8088').rstrip('/')
+# Google OAuth 2.0 (Authorization Code + PKCE). The client secret stays on the server;
+# sign-in with Google is switched off while the client id or secret is empty.
+GOOGLE_CLIENT_ID = os.getenv('GOOGLE_CLIENT_ID', '').strip()
+GOOGLE_CLIENT_SECRET = os.getenv('GOOGLE_CLIENT_SECRET', '').strip()
+GOOGLE_REDIRECT_URI = os.getenv('GOOGLE_REDIRECT_URI', '').strip() or APP_BASE_URL + '/api/v1/auth/google/callback/'
+GOOGLE_TIMEOUT_SECONDS = float(os.getenv('GOOGLE_TIMEOUT_SECONDS', '10'))
 LOGGING = {'version': 1, 'disable_existing_loggers': False,
     'handlers': {'console': {'class': 'logging.StreamHandler'}},
     'root': {'handlers': ['console'], 'level': 'INFO'}}

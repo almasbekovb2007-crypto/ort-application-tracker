@@ -47,6 +47,9 @@ services:
       STRIPE_ALLOW_LIVE: ${STRIPE_ALLOW_LIVE:-0}
       STRIPE_CURRENCY: ${STRIPE_CURRENCY:-kgs}
       APP_BASE_URL: ${APP_BASE_URL:-http://localhost:${APP_PORT:-8088}}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
     depends_on:
       db:
         condition: service_healthy

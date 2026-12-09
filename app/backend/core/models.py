@@ -348,3 +348,24 @@ class EmailCode(models.Model):
     class Meta:
         db_table = 'email_codes'
         indexes = [models.Index(fields=['email', 'purpose', 'created_at'])]
+
+
+class SocialAccount(models.Model):
+    """Link between an ORT user and an external identity (Google `sub`).
+
+    Users are found by (provider, subject), never by email alone. Only the stable
+    subject id is stored: Google access/refresh tokens are discarded after sign-in.
+    """
+    PROVIDERS = [('google', 'Google')]
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='social_accounts')
+    provider = models.CharField(max_length=20, choices=PROVIDERS)
+    subject = models.CharField(max_length=255)
+    email_at_link = models.EmailField(max_length=254, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    last_login_at = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        db_table = 'social_accounts'
+        constraints = [
+            models.UniqueConstraint(fields=['provider', 'subject'], name='social_provider_subject_unique'),
+            models.UniqueConstraint(fields=['user', 'provider'], name='social_user_provider_unique'),
+        ]

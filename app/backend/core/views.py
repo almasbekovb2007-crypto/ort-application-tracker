@@ -24,7 +24,10 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
-from . import billing, selectors, services
+from django.http import HttpResponseRedirect
+from django.views.decorators.cache import never_cache
+from django.views.decorators.http import require_GET
+from . import billing, google_auth, selectors, services
 from .errors import Conflict
 from .models import (Application, Category, Center, City, Cohort, Course, EmailCode, Language, Notification,
     Review, Role, Teacher, TrialRegistration, TrialTest, User)
@@ -37,6 +40,7 @@ class RegisterThrottle(AnonRateThrottle): scope = 'register'
 class EmailCodeThrottle(AnonRateThrottle): scope = 'email_code'
 class PasswordChangeThrottle(UserRateThrottle): scope = 'password_change'
 class BillingThrottle(UserRateThrottle): scope = 'billing'
+class GoogleStartThrottle(AnonRateThrottle): scope = 'google_start'
 
 
 logger = logging.getLogger('core.views')
@@ -240,6 +244,49 @@ def auth_logout(request):
     if request.user.is_authenticated: services.audit(request.user, 'logout')
     logout(request)
     return Response({'ok': True})
+
+
+@csrf_protect
+@api_view(['POST'])
+@authentication_classes([])
+@permission_classes([AllowAny])
+@throttle_classes([GoogleStartThrottle])
+def auth_google_start(request):
+    """Begin sign-in/sign-up with Google; returns the URL the browser must open."""
+    SessionAuthentication().enforce_csrf(request)
+    if not google_auth.enabled():
+        return Response({'error': {'message': 'Вход через Google пока не настроен.'}}, status=503)
+    intent = request.data.get('intent') if isinstance(request.data.get('intent'), str) else 'login'
+    role = request.data.get('role') if isinstance(request.data.get('role'), str) else 'student'
+    if intent not in google_auth.INTENTS: raise ValidationError({'intent': ['Некорректный сценарий входа.']})
+    if role not in google_auth.SIGNUP_ROLES: raise ValidationError({'role': ['Некорректная роль.']})
+    return Response({'url': google_auth.start(request, intent, role)})
+
+
+@never_cache
+@require_GET
+def auth_google_callback(request):
+    """Google redirects here. Every outcome ends with a redirect back to the SPA."""
+    try:
+        flow = google_auth.consume_flow(request, request.GET.get('state', ''))
+        error = request.GET.get('error')
+        if error:
+            raise google_auth.GoogleAuthError('cancelled' if error == 'access_denied' else 'error', 'google returned an error')
+        token = google_auth.exchange_code(request.GET.get('code', ''), flow['verifier'])
+        claims = google_auth.verify_id_token(token, flow['nonce'])
+        user, created = google_auth.resolve_user(claims, flow)
+    except google_auth.GoogleAuthError as rejection:
+        logger.info('Google sign-in rejected: %s (%s)', rejection.code, rejection.detail)
+        return HttpResponseRedirect('/?auth=google-' + rejection.code)
+    except Exception:
+        logger.exception('Google sign-in failed unexpectedly')
+        return HttpResponseRedirect('/?auth=google-error')
+    login(request, user, backend='django.contrib.auth.backends.ModelBackend')
+    services.audit(user, 'login', method='google')
+    if created: billing.create_customer_after_registration(user)
+    role = user.role.name
+    page = 'profile' if created and role == 'center' else 'overview'
+    return HttpResponseRedirect(f'/?auth=google-ok#/dashboard/{role}/{page}')
 
 
 @api_view(['GET', 'PATCH'])

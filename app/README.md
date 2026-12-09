@@ -70,6 +70,33 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1
 
 Переменные `.env`: `STRIPE_MODE=test`, `STRIPE_SECRET_KEY=sk_test_...`, `STRIPE_WEBHOOK_SECRET=whsec_...`, `STRIPE_CURRENCY=kgs`, `APP_BASE_URL=http://localhost:8088`. Ключ режима, не совпадающего с `STRIPE_MODE`, отклоняется; live-ключ работает только при `STRIPE_MODE=live` и `STRIPE_ALLOW_LIVE=1`. Для локальной разработки webhook перенаправляется командой `stripe listen --forward-to localhost:8088/api/v1/payments/stripe/webhook/`, а выданный ею `whsec_...` записывается в `STRIPE_WEBHOOK_SECRET`.
 
+## Вход через Google
+
+Регистрация и вход через Google работают параллельно со входом по почте и паролю. Используется серверный OAuth 2.0 Authorization Code flow с PKCE, `state` и `nonce`; Supabase и сторонние посредники не нужны, всё бесплатно.
+
+1. Кнопка «Продолжить с Google» в окне входа или регистрации вызывает `POST /api/v1/auth/google/start/` (с CSRF-токеном). Сервер сохраняет в сессии `state`, `nonce` и PKCE verifier (живут 10 минут, используются один раз) и возвращает адрес страницы Google.
+2. Google возвращает пользователя на `GET /api/v1/auth/google/callback/`. Сервер сверяет `state`, обменивает code на токены (client secret и verifier отправляются только с сервера) и проверяет ID Token официальной библиотекой `google-auth`: подпись по ключам Google, `iss`, `aud`, `exp`, а также `azp` и `nonce`. Access token Google сразу отбрасывается, в журнал не пишутся ни code, ни токены.
+3. Пользователь ищется по Google `sub` (таблица `social_accounts`). Если связи нет:
+   - почта не подтверждена в Google — вход отклоняется;
+   - есть аккаунт ОРТ с той же почтой — он привязывается автоматически, только если Google отвечает за почту (`@gmail.com` или Google Workspace с claim `hd`), аккаунт не администратор, не заблокирован и ещё не привязан к другому Google. Иначе пользователь входит по паролю;
+   - аккаунта нет — создаётся новый: со страницы регистрации с выбранной ролью (абитуриент или учебный центр), со страницы входа — абитуриент. Пароль не задаётся; его можно установить через «Забыли пароль?».
+4. Сервер создаёт обычную сессию Django (cookie `sessionid`: HttpOnly, SameSite=Lax, Secure при `COOKIE_SECURE=1`, ключ меняется при входе, срок 12 часов с продлением при активности) и перенаправляет в кабинет. Ошибки и отмена возвращают на главную с понятным сообщением.
+
+RLS в PostgreSQL не используется и не нужен: браузер не обращается к базе напрямую, доступ к данным проверяет Django (`core/selectors.py`, `core/services.py`) по пользователю из сессии. Вход через Google создаёт ту же сессию, поэтому правила доступа одинаковы для обоих способов входа.
+
+### Настройка Google Cloud Console
+
+1. Откройте https://console.cloud.google.com/, создайте проект (или выберите существующий).
+2. «APIs & Services» → «OAuth consent screen» (Google Auth Platform → Branding/Audience): тип пользователей **External**, название приложения «Багыт», почта поддержки. Пока приложение в статусе **Testing**, войти могут только адреса из списка **Test users** — добавьте свои.
+3. «Data Access» / Scopes: `openid`, `.../auth/userinfo.email`, `.../auth/userinfo.profile` (не требуют проверки Google).
+4. «Credentials» → «Create credentials» → «OAuth client ID» → тип **Web application**.
+   - Authorized JavaScript origins: `http://localhost:8088` (и боевой домен).
+   - Authorized redirect URIs: `http://localhost:8088/api/v1/auth/google/callback/` (для продакшена — `https://<домен>/api/v1/auth/google/callback/`). Адрес должен совпадать с `GOOGLE_REDIRECT_URI` символ в символ.
+5. Скопируйте Client ID и Client secret в `.env`: `GOOGLE_CLIENT_ID=...`, `GOOGLE_CLIENT_SECRET=...`, `GOOGLE_REDIRECT_URI=http://localhost:8088/api/v1/auth/google/callback/`. Секрет хранится только в `.env` сервера (файл не коммитится).
+6. Пересоберите и перезапустите: `docker compose up -d --build`. Миграция `0006_social_accounts` применится автоматически. Кнопка Google появляется, только когда заданы Client ID и Client secret.
+
+Для продакшена: HTTPS, `COOKIE_SECURE=1`, `APP_BASE_URL` и `CSRF_TRUSTED_ORIGINS` с боевым доменом, публикация consent screen (статус In production).
+
 ## Подключение через pgAdmin
 
 Добавьте новое подключение, не меняя старую базу:
@@ -147,7 +174,7 @@ app/
 
 Префикс `/api/v1/`. Публичный `GET bootstrap/` отдаёт каталог без пользователей/заявок; после входа добавляет только доступные текущей роли данные. Закрытые команды проверяют роль и владельца на сервере. Клиент не управляет своим статусом и не назначает себе роль администратора.
 
-Основные маршруты: `auth/csrf/`, `auth/register/`, `auth/login/`, `auth/logout/`, `auth/password/`, `me/`, `dictionary/`, `applications/`, `applications/{id}/cancel/`, `applications/{id}/review/`, `center/courses/`, `center/courses/{id}/cohorts/`, `center/cohorts/{id}/`, `center/applications/{id}/accept/`, `center/applications/{id}/reject/`, `center/trial-tests/`, `trial-tests/{id}/registrations/`, `trial-registrations/{id}/cancel/`, `admin/{centers,courses,reviews}/{id}/{approve,reject}/`, `admin/categories/`, `notifications/{id}/read/`, `applications/{id}/payments/`, `billing/cards/`, `billing/cards/setup/`, `billing/cards/{id}/`, `payments/stripe/webhook/`.
+Основные маршруты: `auth/csrf/`, `auth/register/`, `auth/login/`, `auth/logout/`, `auth/password/`, `me/`, `dictionary/`, `applications/`, `applications/{id}/cancel/`, `applications/{id}/review/`, `center/courses/`, `center/courses/{id}/cohorts/`, `center/cohorts/{id}/`, `center/applications/{id}/accept/`, `center/applications/{id}/reject/`, `center/trial-tests/`, `trial-tests/{id}/registrations/`, `trial-registrations/{id}/cancel/`, `admin/{centers,courses,reviews}/{id}/{approve,reject}/`, `admin/categories/`, `notifications/{id}/read/`, `applications/{id}/payments/`, `billing/cards/`, `billing/cards/setup/`, `billing/cards/{id}/`, `payments/stripe/webhook/`, `auth/google/start/`, `auth/google/callback/`.
 
 При росте каталога и числа пользователей агрегированный `bootstrap` следует заменить пагинированными списками отдельных разделов и поиском на сервере. Нагрузочные показатели ТЗ в 500 одновременных пользователей этой локальной проверкой не подтверждались.
 
