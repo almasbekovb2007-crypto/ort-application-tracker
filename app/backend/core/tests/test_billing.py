@@ -16,7 +16,7 @@ from rest_framework.test import APIClient
 
 from core import billing
 from core.models import (Application, CardSetup, Category, Center, City, Cohort, Course, Language, Notification,
-                         Payment, PaymentCard, Role, StripeCustomer, StripeWebhookEvent, Teacher, User)
+                         Payment, PaymentCard, Role, StripeCustomer, StripeWebhookEvent, Teacher, TrialTest, User)
 
 PASSWORD = 'Test-Only-Strong-2026!'
 WEBHOOK_SECRET = 'whsec_unit_test_only'
@@ -57,7 +57,11 @@ class FakeStripe:
         self.calls.append(('checkout.sessions.create', params, options))
         sid = f'cs_test_fake{len(self.sessions) + 1}'
         session = SimpleNamespace(id=sid, url=f'https://checkout.stripe.com/c/pay/{sid}', status='open',
-                                  customer=params['customer'], params=params)
+                                  customer=params['customer'], params=params, metadata=params.get('metadata'),
+                                  payment_status='unpaid')
+        if params['mode'] == 'payment':
+            price = params['line_items'][0]['price_data']
+            session.amount_total, session.currency = price['unit_amount'], price['currency']
         self.sessions[sid] = session
         return session
 
@@ -89,6 +93,30 @@ def signed(payload, secret=WEBHOOK_SECRET, timestamp=None):
 
 @override_settings(**TEST_KEYS)
 class BillingTests(TestCase):
+    def test_paid_trial_recovers_on_return_and_cannot_be_charged_again(self):
+        trial = TrialTest.objects.create(center=self.cohort.center, title='Тест <ОРТ>',
+            starts_at=timezone.now() + timedelta(days=3), capacity=5, address='Бишкек', price=200)
+        self.api.force_login(self.student)
+        booked = self.api.post(f'/api/v1/trial-tests/{trial.pk}/registrations/',
+            {'name': 'Ученик', 'phone': '+996555111222'}, format='json')
+        self.assertEqual(booked.status_code, 201, booked.content)
+        registration = booked.json()['id']
+        payment = Payment.objects.get(trial_registration_id=registration)
+        session = self.fake.sessions[payment.checkout_session_id]
+        session.status, session.payment_status, session.payment_intent = 'complete', 'paid', 'pi_trial_paid'
+        payment.status = 'failed'  # a previous attempt with another card failed
+        payment.save(update_fields=['status'])
+
+        with self.captureOnCommitCallbacks(execute=True):
+            result = self.api.post(f'/api/v1/trial-registrations/{registration}/payment-status/', {}, format='json')
+        self.assertEqual(result.json(), {'status': 'registered'})
+        self.assertIn('Тест &lt;ОРТ&gt;', mail.outbox[-1].alternatives[0].content)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, 'succeeded')
+        retry = self.api.post(f'/api/v1/trial-registrations/{registration}/checkout/', {}, format='json')
+        self.assertEqual(retry.json(), {'status': 'registered'})
+        self.assertEqual(self.fake.count('checkout.sessions.create'), 1)
+
     @classmethod
     def setUpTestData(cls):
         cls.roles = {name: Role.objects.create(name=name) for name in ['student', 'center', 'admin']}

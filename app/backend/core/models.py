@@ -1,3 +1,4 @@
+from datetime import timedelta
 from django.contrib.auth.base_user import AbstractBaseUser, BaseUserManager
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
@@ -8,6 +9,8 @@ from django.utils import timezone
 
 MODERATION = [('pending', 'На проверке'), ('approved', 'Одобрено'), ('rejected', 'Отклонено')]
 APPLICATION_STATUS = [('pending', 'На рассмотрении'), ('accepted', 'Принята'), ('rejected', 'Отклонена'), ('cancelled', 'Отменена')]
+TRIAL_RESULT_FORMATS = [('subject', 'Предметный тест'), ('general', 'Общий тест')]
+TRIAL_GENERAL_SECTIONS = ('math', 'analogy', 'reading', 'grammar')
 
 
 class Lookup(models.Model):
@@ -78,6 +81,11 @@ class Center(models.Model):
     city = models.ForeignKey(City, on_delete=models.PROTECT)
     name = models.CharField(max_length=150)
     description = models.TextField(blank=True)
+    training_description = models.TextField(blank=True)
+    website_url = models.URLField(max_length=400, blank=True)
+    instagram_url = models.URLField(max_length=400, blank=True)
+    tiktok_url = models.URLField(max_length=400, blank=True)
+    facebook_url = models.URLField(max_length=400, blank=True)
     address = models.CharField(max_length=250)
     phone = models.CharField(max_length=30)
     verification_status = models.CharField(max_length=20, choices=MODERATION, default='pending')
@@ -88,6 +96,43 @@ class Center(models.Model):
     class Meta:
         db_table = 'centers'
         indexes = [models.Index(fields=['verification_status', 'city'])]
+
+
+class StudentAvatar(models.Model):
+    user = models.OneToOneField(User, on_delete=models.CASCADE, primary_key=True)
+    image = models.BinaryField()
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class CenterPhoto(models.Model):
+    KINDS = [('general', 'Фотографии'), ('certificate', 'Сертификаты'),
+             ('achievement', 'Достижения учеников'), ('profile', 'Фото профиля')]
+    center = models.ForeignKey(Center, on_delete=models.CASCADE, related_name='photos')
+    image = models.BinaryField()
+    caption = models.CharField(max_length=120)
+    kind = models.CharField(max_length=16, choices=KINDS, default='general')
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['center'], condition=Q(kind='profile'),
+                                               name='center_one_profile_photo')]
+
+
+class CenterFavorite(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='favorite_centers')
+    center = models.ForeignKey('Center', on_delete=models.CASCADE, related_name='favorited_by')
+    created_at = models.DateTimeField(default=timezone.now)
+    class Meta:
+        db_table = 'center_favorites'
+        constraints = [models.UniqueConstraint(fields=['user', 'center'], name='center_favorite_user_center_unique')]
+
+
+class CourseFavorite(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='favorite_courses')
+    course = models.ForeignKey('Course', on_delete=models.CASCADE, related_name='favorited_by')
+    created_at = models.DateTimeField(default=timezone.now)
+    class Meta:
+        db_table = 'course_favorites'
+        constraints = [models.UniqueConstraint(fields=['user', 'course'], name='course_favorite_user_course_unique')]
 
 
 class Teacher(models.Model):
@@ -127,8 +172,8 @@ class Cohort(models.Model):
     start_date = models.DateField()
     end_date = models.DateField()
     price = models.DecimalField(max_digits=12, decimal_places=2)
-    # Reserved schema field only. This release always writes zero and exposes no payment API.
     booking_fee = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    booking_fee_mode = models.CharField(max_length=10, choices=[('fixed', 'Фиксированная сумма'), ('percent', 'Процент')], default='fixed')
     capacity = models.PositiveSmallIntegerField(validators=[MinValueValidator(1), MaxValueValidator(500)])
     learning_format = models.CharField(max_length=20, choices=[('offline', 'Очно'), ('online', 'Онлайн'), ('hybrid', 'Смешанный')])
     language = models.ForeignKey(Language, on_delete=models.PROTECT)
@@ -139,7 +184,13 @@ class Cohort(models.Model):
         constraints = [
             models.CheckConstraint(condition=Q(capacity__gt=0), name='cohort_capacity_positive'),
             models.CheckConstraint(condition=Q(price__gte=0), name='cohort_price_nonnegative'),
-            models.CheckConstraint(condition=Q(booking_fee__gte=0) & Q(booking_fee__lte=F('price')), name='cohort_fee_range'),
+            models.CheckConstraint(
+                condition=Q(booking_fee__gte=0) & (
+                    (Q(booking_fee_mode='fixed') & Q(booking_fee__lte=F('price')))
+                    | (Q(booking_fee_mode='percent') & Q(booking_fee__lte=100))
+                ),
+                name='cohort_fee_range',
+            ),
             models.CheckConstraint(condition=Q(end_date__gte=F('start_date')), name='cohort_date_order'),
         ]
         indexes = [models.Index(fields=['course', 'status', 'learning_format', 'language'])]
@@ -181,6 +232,7 @@ class Application(models.Model):
     contact_name = models.CharField(max_length=150)
     contact_phone = models.CharField(max_length=30)
     price_snapshot = models.DecimalField(max_digits=12, decimal_places=2)
+    booking_fee_snapshot = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     comment = models.TextField(blank=True)
     decision_reason = models.CharField(max_length=1000, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
@@ -260,10 +312,16 @@ class StripeWebhookEvent(models.Model):
 
 
 class Payment(models.Model):
-    """Online payment of an accepted application through Stripe Checkout."""
+    """An online or cash installment for an accepted course application."""
     STATUS = [('pending', 'Ожидает оплаты'), ('succeeded', 'Оплачено'), ('failed', 'Ошибка оплаты')]
-    application = models.OneToOneField(Application, on_delete=models.PROTECT)
+    PURPOSE = [('booking', 'Бронь'), ('balance', 'Остаток курса'), ('trial', 'Пробный тест')]
+    METHOD = [('online', 'Онлайн'), ('cash', 'Наличные')]
+    application = models.ForeignKey(Application, null=True, blank=True, on_delete=models.PROTECT, related_name='payments')
+    trial_registration = models.ForeignKey('TrialRegistration', null=True, blank=True, on_delete=models.PROTECT, related_name='payments')
+    purpose = models.CharField(max_length=10, choices=PURPOSE, default='balance')
+    method = models.CharField(max_length=10, choices=METHOD, default='online')
     user = models.ForeignKey(User, null=True, on_delete=models.PROTECT, related_name='payments')
+    recorded_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.PROTECT, related_name='recorded_course_payments')
     stripe_customer = models.ForeignKey(StripeCustomer, null=True, on_delete=models.PROTECT, related_name='payments')
     environment = models.CharField(max_length=4, choices=STRIPE_ENVIRONMENTS, blank=True)
     amount = models.DecimalField(max_digits=12, decimal_places=2)
@@ -274,34 +332,66 @@ class Payment(models.Model):
     checkout_session_id = models.CharField(max_length=255, null=True, unique=True)
     provider_transaction_id = models.CharField(max_length=150, null=True, unique=True)
     failure_message = models.CharField(max_length=255, blank=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
     class Meta:
         db_table = 'payments'
-        constraints = [models.CheckConstraint(condition=Q(amount__gt=0), name='payment_amount_positive')]
+        constraints = [
+            models.CheckConstraint(condition=Q(amount__gt=0), name='payment_amount_positive'),
+            models.CheckConstraint(condition=(Q(application__isnull=False, trial_registration__isnull=True) | Q(application__isnull=True, trial_registration__isnull=False)), name='payment_has_one_target'),
+        ]
 
 
 class TrialTest(models.Model):
     center = models.ForeignKey(Center, on_delete=models.PROTECT, related_name='trial_tests')
     title = models.CharField(max_length=150)
+    subject = models.CharField(max_length=100, blank=True)
+    result_format = models.CharField(max_length=7, choices=TRIAL_RESULT_FORMATS, default='subject')
     description = models.TextField(blank=True)
     starts_at = models.DateTimeField()
     duration_minutes = models.PositiveSmallIntegerField(default=210)
     price = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     capacity = models.PositiveSmallIntegerField()
     address = models.CharField(max_length=250)
+
+    @property
+    def ends_at(self):
+        return self.starts_at + timedelta(minutes=self.duration_minutes)
+
     class Meta:
         db_table = 'trial_tests'
         constraints = [models.CheckConstraint(condition=Q(capacity__gt=0), name='trial_capacity_positive'), models.CheckConstraint(condition=Q(price__gte=0), name='trial_price_nonnegative')]
 
 
 class TrialRegistration(models.Model):
+    CONFIRMED_STATUSES = ('registered', 'attended', 'missed')
     trial_test = models.ForeignKey(TrialTest, on_delete=models.PROTECT, related_name='registrations')
     student = models.ForeignKey(User, on_delete=models.PROTECT)
     contact_name = models.CharField(max_length=150)
     contact_phone = models.CharField(max_length=30)
-    status = models.CharField(max_length=20, choices=[('registered', 'Записан'), ('cancelled', 'Отменена'), ('attended', 'Посетил')], default='registered')
+    status = models.CharField(max_length=20, choices=[('pending_payment', 'Ожидает оплаты'), ('registered', 'Записан'), ('cancelled', 'Отменена'), ('attended', 'Посетил'), ('missed', 'Пропущен')], default='registered')
+    score = models.PositiveSmallIntegerField(null=True, blank=True)
+    result_subject = models.CharField(max_length=100, blank=True)
+    preparation_minutes = models.PositiveIntegerField(default=0)
+    attendance_confirmed_at = models.DateTimeField(null=True, blank=True)
+    result_published_at = models.DateTimeField(null=True, blank=True)
+    section_scores = models.JSONField(default=dict, blank=True)
+    result_feedback = models.TextField(blank=True)
     created_at = models.DateTimeField(default=timezone.now)
+
+    @property
+    def confirmed_status(self):
+        if self.status in self.CONFIRMED_STATUSES and not self.attendance_confirmed_at:
+            return 'registered'
+        return self.status
+
+    @property
+    def result_total(self):
+        if self.result_published_at and self.section_scores:
+            return sum(self.section_scores.values())
+        return None
+
     class Meta:
         db_table = 'trial_registrations'
         constraints = [models.UniqueConstraint(fields=['trial_test', 'student'], name='trial_student_unique')]
@@ -330,6 +420,7 @@ class Notification(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='notifications')
     title = models.CharField(max_length=150)
     message = models.CharField(max_length=1000)
+    link = models.CharField(max_length=500, blank=True)
     is_read = models.BooleanField(default=False)
     created_at = models.DateTimeField(default=timezone.now)
     class Meta:

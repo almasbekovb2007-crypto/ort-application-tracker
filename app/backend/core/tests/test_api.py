@@ -1,8 +1,11 @@
 from datetime import timedelta
 from decimal import Decimal
+from io import BytesIO
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from django.core import mail
 from django.utils import timezone
+from openpyxl import load_workbook
 from rest_framework.test import APIClient
 from core.models import (Application, AuditLog, Category, Center, City, Cohort, Course,
     Language, Notification, Payment, Review, Role, Schedule, Teacher, TrialRegistration, TrialTest, User)
@@ -88,6 +91,38 @@ class AppTests(TestCase):
         self.assertEqual(self.client.get('/api/v1/me/').status_code,200)
         self.assertEqual(self.client.post('/api/v1/auth/logout/',{},format='json').status_code,200)
         self.assertEqual(self.client.get('/api/v1/me/').status_code,403)
+
+    def test_admin_demo_switch_is_session_scoped_and_not_available_to_regular_users(self):
+        self.center.owner = self.admin
+        self.center.name = 'Демо-центр администратора'
+        self.center.save(update_fields=['owner', 'name'])
+        client = self.as_user(self.admin)
+        session = client.session
+        session['admin_workspace_demo'] = True
+        session.save()
+        changed = client.post('/api/v1/admin/switch-role/', {'role': 'center'}, format='json')
+        self.assertEqual(changed.status_code, 200)
+        self.assertEqual(client.get('/api/v1/bootstrap/').json()['session']['role'], 'center')
+        created = client.post('/api/v1/center/teachers/', {
+            'full_name': 'Демо-преподаватель', 'experience_years': 2,
+            'subjects': ['Математика'], 'description': 'Подготовка к ОРТ.',
+        }, format='json')
+        self.assertEqual(created.status_code, 201, created.content)
+        self.assertTrue(client.get('/api/v1/bootstrap/').json()['session']['canSwitchRole'])
+        client.post('/api/v1/admin/switch-role/', {'role': 'student'}, format='json')
+        self.assertEqual(client.get('/api/v1/bootstrap/').json()['session']['role'], 'student')
+        regular = self.as_user(self.student)
+        self.assertEqual(regular.post('/api/v1/admin/switch-role/', {'role': 'center'}, format='json').status_code, 403)
+        self.assertFalse(regular.get('/api/v1/bootstrap/').json()['session'].get('canSwitchRole', False))
+
+    def test_regular_student_and_center_keep_their_account_role_in_bootstrap(self):
+        student_payload = self.as_user(self.student).get('/api/v1/bootstrap/').json()
+        self.assertEqual(student_payload['session']['role'], 'student')
+        self.assertFalse(student_payload['session']['canSwitchRole'])
+        center_payload = self.as_user(self.owner).get('/api/v1/bootstrap/').json()
+        self.assertEqual(center_payload['session']['role'], 'center')
+        self.assertIsNotNone(center_payload['session']['centerId'])
+        self.assertFalse(center_payload['session']['canSwitchRole'])
 
     def test_login_and_registration_enforce_csrf_for_anonymous(self):
         c=APIClient(enforce_csrf_checks=True)
@@ -188,6 +223,145 @@ class AppTests(TestCase):
         self.as_user(self.student).post(cancel,{},format='json')
         again=self.client.post(route,data,format='json');self.assertEqual(again.json()['id'],r.json()['id']);self.assertEqual(TrialRegistration.objects.count(),1)
 
+    def test_trial_outcome_requires_center_owner_and_finished_test(self):
+        registration = TrialRegistration.objects.create(
+            trial_test=self.trial, student=self.student, contact_name='Ученик',
+            contact_phone='+996555123456')
+        base = f'/api/v1/center/trial-tests/{self.trial.pk}/participants/'
+        url = base + f'{registration.pk}/outcome/'
+        result = {'outcome': 'publish', 'score': 0, 'feedback': 'Повторите дроби.'}
+        self.assertEqual(self.as_user(self.student).post(url, result).status_code, 403)
+        self.assertEqual(self.client.post(f'/api/v1/trial-registrations/{registration.pk}/outcome/', result).status_code, 404)
+        self.assertEqual(self.as_user(self.owner2).get(base).status_code, 404)
+        self.assertEqual(self.client.post(url, result).status_code, 404)
+        self.assertEqual(self.as_user(self.owner).post(url, result).status_code, 409)
+        self.trial.starts_at = timezone.now() - timedelta(days=1)
+        self.trial.subject = 'Математика'
+        self.trial.save(update_fields=['starts_at', 'subject'])
+        self.assertEqual(self.client.post(url, {'outcome': 'attended'}).json()['status'], 'attended')
+        self.assertIsNone(self.as_user(self.student).get('/api/v1/me/trial-results/').json()['outcomes'][0]['result'])
+        self.assertEqual(self.as_user(self.owner).post(url, {'outcome': 'publish'}).status_code, 400)
+        self.assertEqual(self.client.post(url, result).status_code, 200)
+        saved = self.as_user(self.student).get('/api/v1/bootstrap/').json()['data']['trialRegistrations'][0]
+        self.assertEqual((saved['status'], saved['result']['score'], saved['result']['subject']), ('attended', 0, 'Математика'))
+        self.assertEqual(saved['result']['feedback'], result['feedback'])
+        self.assertEqual(self.as_user(self.other).get('/api/v1/me/trial-results/').json()['outcomes'], [])
+
+    def test_missed_trial_and_general_result_rules(self):
+        self.trial.starts_at = timezone.now() - timedelta(hours=5)
+        self.trial.result_format = 'general'
+        self.trial.save(update_fields=['starts_at', 'result_format'])
+        registration = TrialRegistration.objects.create(
+            trial_test=self.trial, student=self.student, contact_name='Ученик',
+            contact_phone='+996555123456', status='pending_payment')
+        base = f'/api/v1/center/trial-tests/{self.trial.pk}/participants/'
+        url = base + f'{registration.pk}/outcome/'
+        client = self.as_user(self.owner)
+        self.assertEqual(client.get(base).json()['participants'], [])
+        self.assertEqual(client.post(url, {'outcome': 'missed'}).status_code, 409)
+        registration.status = 'registered'
+        registration.save(update_fields=['status'])
+        self.assertEqual(client.post(url, {'outcome': 'missed'}).json()['status'], 'missed')
+        scores = {'math': 70, 'analogy': 0, 'reading': 90, 'grammar': 50}
+        publish = {'outcome': 'publish', 'section_scores': scores, 'feedback': 'Грамматика: согласование.'}
+        self.assertEqual(client.post(url, publish).status_code, 409)
+        self.assertEqual(client.post(url, {'outcome': 'attended'}).status_code, 200)
+        self.assertEqual(client.post(url, {'outcome': 'publish', 'score': 100}).status_code, 400)
+        self.assertEqual(client.post(url, {**publish, 'section_scores': {'math': 70}}).status_code, 400)
+        self.assertEqual(client.post(url, {**publish, 'section_scores': {**scores, 'extra': 1}}).status_code, 400)
+        result = client.post(url, publish).json()['result']
+        self.assertEqual(result['sectionScores'], scores)
+        self.assertEqual(result['totalScore'], 210)
+        self.assertEqual(client.post(url, {'outcome': 'missed'}).status_code, 409)
+        self.assertEqual(client.patch(f'/api/v1/center/trial-tests/{self.trial.pk}/result-format/',
+                                      {'result_format': 'subject', 'subject': 'Физика'}).status_code, 409)
+        self.assertEqual(self.as_user(self.student).post(f'/api/v1/trial-registrations/{registration.pk}/cancel/', {}).status_code, 409)
+
+    def test_old_self_report_is_not_a_result_from_the_center(self):
+        registration = TrialRegistration.objects.create(
+            trial_test=self.trial, student=self.student, contact_name='Ученик', contact_phone='+996555123456',
+            status='attended', score=179, result_subject='Математика')
+        result = self.as_user(self.student).get('/api/v1/me/trial-results/').json()['outcomes'][0]
+        self.assertEqual(result, {'id': registration.pk, 'status': 'registered', 'result': None})
+        data = self.as_user(self.owner).get('/api/v1/bootstrap/').json()['data']
+        self.assertEqual(data['centerTrialAttendance'][str(self.trial.pk)], {'booked': 1, 'attended': 0})
+
+    def test_trial_excel_bulk_publish_is_atomic_and_matches_duplicate_names(self):
+        self.trial.starts_at = timezone.now() - timedelta(days=1)
+        self.trial.result_format = 'general'
+        self.trial.save(update_fields=['starts_at', 'result_format'])
+        registrations = [TrialRegistration.objects.create(
+            trial_test=self.trial, student=u, contact_name='=Одинаковое имя',
+            contact_phone='+996555123456') for u in (self.student, self.other)]
+        url = f'/api/v1/center/trial-tests/{self.trial.pk}/results-file/'
+        self.assertEqual(self.as_user(self.student).get(url).status_code, 403)
+        self.assertEqual(self.as_user(self.owner2).get(url).status_code, 404)
+        client = self.as_user(self.owner)
+        export = client.get(url)
+        self.assertEqual(export.status_code, 200)
+        workbook = load_workbook(BytesIO(b''.join(export.streaming_content)))
+        sheet = workbook.active
+        self.assertEqual([sheet.cell(6, i).value for i in range(3, 8)],
+                         ['Математика', 'Аналогии', 'Чтение и понимание', 'Грамматика', 'Общий балл'])
+        self.assertTrue(sheet.column_dimensions['I'].hidden)
+        self.assertEqual(sheet['B7'].data_type, 's')
+        self.assertTrue(sheet['G7'].value.startswith('=IF(COUNT(C7:F7)=4,SUM(C7:F7)'))
+        # Sorting the full rows must keep each set of marks with the right participant.
+        token = sheet['I7'].value
+        sheet['I7'], sheet['I8'] = sheet['I8'].value, token
+        for col, score in zip('CDEF', (0, 35, 20, 15)):
+            sheet[f'{col}7'] = score
+        sheet['H7'] = 'Повторить грамматику.'
+        sheet['C8'] = 10
+
+        def upload():
+            buffer = BytesIO()
+            workbook.save(buffer)
+            return client.post(url, {'file': SimpleUploadedFile('results.xlsx', buffer.getvalue())}, format='multipart')
+
+        rejected = upload()
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn('Строка 8', rejected.json()['error']['fields'][0])
+        self.assertFalse(TrialRegistration.objects.filter(pk__in=[r.pk for r in registrations],
+                                                          result_published_at__isnull=False).exists())
+        sheet['C8'] = None
+        grade = upload()
+        self.assertEqual(grade.status_code, 200, grade.content)
+        self.assertEqual(grade.json(), {'published': 1, 'missed': 1, 'unchanged': 0})
+        self.assertEqual(upload().json(), {'published': 0, 'missed': 0, 'unchanged': 2})
+        missed, passed = registrations
+        missed.refresh_from_db()
+        passed.refresh_from_db()
+        self.assertEqual((missed.status, passed.result_total), ('missed', 70))
+        self.assertEqual(passed.section_scores['math'], 0)
+        self.assertEqual(passed.result_feedback, 'Повторить грамматику.')
+        sheet['D7'] = 40
+        self.assertEqual(upload().status_code, 400)  # A stale file cannot overwrite a newer grade.
+
+    def test_trial_excel_subject_blank_preserves_published_result(self):
+        self.trial.starts_at = timezone.now() - timedelta(days=1)
+        self.trial.subject = 'Биология'
+        self.trial.save(update_fields=['starts_at', 'subject'])
+        registration = TrialRegistration.objects.create(
+            trial_test=self.trial, student=self.student, contact_name='Ученик', contact_phone='+996555123456')
+        client = self.as_user(self.owner)
+        base = f'/api/v1/center/trial-tests/{self.trial.pk}/'
+        result = client.post(base + f'participants/{registration.pk}/outcome/', {'outcome': 'publish', 'score': 60})
+        self.assertEqual(result.status_code, 200)
+        workbook = load_workbook(BytesIO(b''.join(client.get(base + 'results-file/').streaming_content)))
+        sheet = workbook.active
+        self.assertEqual([sheet.cell(6, i).value for i in range(2, 6)],
+                         ['Имя участника', 'Балл', 'Рекомендации', 'Код строки'])
+        self.assertEqual(sheet['C7'].value, 60)
+        sheet['C7'] = None
+        buffer = BytesIO()
+        workbook.save(buffer)
+        response = client.post(base + 'results-file/',
+            {'file': SimpleUploadedFile('results.xlsx', buffer.getvalue())}, format='multipart')
+        self.assertEqual(response.json(), {'published': 0, 'missed': 0, 'unchanged': 1})
+        registration.refresh_from_db()
+        self.assertEqual(registration.score, 60)
+
     def test_user_blocking_requires_admin_and_disables_login(self):
         route=f'/api/v1/users/{self.student.id}/block/'
         self.assertEqual(self.as_user(self.owner).post(route,{},format='json').status_code,403)
@@ -230,16 +404,34 @@ class AppTests(TestCase):
         self.assertEqual(self.as_user(self.other).post(f'/api/v1/notifications/{notification.id}/read/',{},format='json').status_code,404)
         self.assertEqual(self.as_user(self.student).post(f'/api/v1/notifications/{notification.id}/read/',{},format='json').status_code,200)
 
-    def test_course_creation_has_zero_fee_and_pending_moderation(self):
+    def test_course_creation_saves_booking_fee_and_pending_moderation(self):
         start=timezone.localdate()+timedelta(days=7)
-        data={'title':'Новый курс','description':'Описание нового курса','program':['Алгебра'],'subject':'Математика','name':'Вечерний поток','teacher_ids':[self.teacher.id],'language':'Русский','start':str(start),'end':str(start+timedelta(days=60)),'schedule':'Пн, Ср · 15:00–16:30','price':'15000','fee':3000,'capacity':10,'format':'online','discount':0}
+        data={'title':'Новый курс','description':'Описание нового курса','program':['Алгебра'],'subject':'Математика','name':'Вечерний поток','teacher_ids':[self.teacher.id],'language':'Русский','start':str(start),'end':str(start+timedelta(days=60)),'schedule':'Пн, Ср · 15:00–16:30','price':'15000','booking_fee':'500','booking_fee_mode':'fixed','capacity':10,'format':'online','discount':0}
         response=self.as_user(self.owner).post('/api/v1/center/courses/',data,format='json')
         self.assertEqual(response.status_code,201,response.content)
         c=Course.objects.get(pk=response.json()['id']);self.assertEqual(c.moderation_status,'pending')
-        g=c.cohorts.get();self.assertEqual(g.booking_fee,0);self.assertEqual(g.teacher.center,self.center);self.assertEqual(g.schedules.count(),2)
+        g=c.cohorts.get();self.assertEqual(g.booking_fee,500);self.assertEqual(g.booking_fee_mode,'fixed');self.assertEqual(g.teacher.center,self.center);self.assertEqual(g.schedules.count(),2)
         self.assertEqual(list(g.teachers.values_list('id', flat=True)), [self.teacher.id])
 
-    def test_teacher_profiles_and_course_teacher_limits(self):
+    def test_percentage_booking_is_snapshotted_with_application(self):
+        self.cohort.booking_fee=10;self.cohort.booking_fee_mode='percent';self.cohort.save()
+        response=self.submit()
+        self.assertEqual(response.status_code,201)
+        application=Application.objects.get(pk=response.json()['id'])
+        self.assertEqual(application.price_snapshot,Decimal('10000.00'))
+        self.assertEqual(application.booking_fee_snapshot,Decimal('1000.00'))
+
+    def test_center_can_record_booking_paid_in_cash(self):
+        self.cohort.booking_fee=500;self.cohort.save()
+        application_id=self.submit().json()['id'];self.accept(application_id)
+        response=self.as_user(self.owner).post(f'/api/v1/center/applications/{application_id}/cash-payment/',{'purpose':'booking'},format='json')
+        self.assertEqual(response.status_code,201,response.content)
+        self.assertEqual(response.json()['amount'],'500.00')
+        self.assertEqual(Payment.objects.get(application_id=application_id).method,'cash')
+        student_data=self.as_user(self.student).get('/api/v1/bootstrap/').json()['data']['applications'][0]
+        self.assertTrue(student_data['bookingPaid'])
+
+    def test_teacher_profiles_and_course_teacher_selection(self):
         teacher_data={'full_name':'Другой преподаватель','experience_years':7,'subjects':['Математика','Физика'],'description':'Готовит к ОРТ.'}
         self.assertEqual(self.as_user(self.owner2).post('/api/v1/center/teachers/',teacher_data,format='json').status_code,201)
         response=self.as_user(self.owner).post('/api/v1/center/teachers/',teacher_data,format='json')
@@ -255,16 +447,18 @@ class AppTests(TestCase):
             'name':'Поток','teacher_ids':[self.teacher.id,teacher_id],'language':'Русский','start':str(start),
             'end':str(start+timedelta(days=60)),'schedule':'Пн, Ср · 15:00–16:30','price':'15000',
             'capacity':10,'format':'online','discount':0}
-        self.assertEqual(self.as_user(self.owner).post('/api/v1/center/courses/',data,format='json').status_code,400)
-        data['is_comprehensive']=True
         response=self.as_user(self.owner).post('/api/v1/center/courses/',data,format='json')
         self.assertEqual(response.status_code,201,response.content)
         course=Course.objects.get(pk=response.json()['id'])
         self.assertEqual(course.cohorts.get().teachers.count(),2)
         data['teacher_ids']=[self.teacher.id,Teacher.objects.get(center=self.center2).id]
         self.assertEqual(self.as_user(self.owner).post(f'/api/v1/center/courses/{course.id}/cohorts/',data,format='json').status_code,400)
-        data['is_comprehensive']=False
-        self.assertEqual(self.as_user(self.owner).patch(f'/api/v1/center/courses/{course.id}/',data,format='json').status_code,400)
+        self.assertEqual(self.as_user(self.owner).patch(f'/api/v1/center/courses/{course.id}/',data,format='json').status_code,200)
+        group = course.cohorts.get()
+        data['teacher_ids'] = [teacher_id]
+        response = self.as_user(self.owner).patch(f'/api/v1/center/cohorts/{group.id}/', data, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(list(group.teachers.values_list('pk', flat=True)), [teacher_id])
 
     def test_invalid_schedule_is_rejected(self):
         with self.assertRaises(Exception): services.parse_schedule('понедельник после обеда')

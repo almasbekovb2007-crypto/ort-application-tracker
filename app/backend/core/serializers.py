@@ -1,7 +1,8 @@
+from urllib.parse import urlsplit
 from django.contrib.auth import password_validation
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
-from .models import Category, City, Language, User
+from .models import Category, City, Language, TRIAL_RESULT_FORMATS, User
 
 
 class ContactSerializer(serializers.Serializer):
@@ -57,6 +58,26 @@ class ProfileSerializer(ContactSerializer):
     school = serializers.CharField(max_length=150, allow_blank=True, required=False)
     address = serializers.CharField(max_length=250, required=False)
     description = serializers.CharField(max_length=3000, required=False)
+    training_description = serializers.CharField(max_length=3000, allow_blank=True, required=False)
+    website_url = serializers.URLField(max_length=400, allow_blank=True, required=False)
+    instagram_url = serializers.URLField(max_length=400, allow_blank=True, required=False)
+    tiktok_url = serializers.URLField(max_length=400, allow_blank=True, required=False)
+    facebook_url = serializers.URLField(max_length=400, allow_blank=True, required=False)
+
+    def validate(self, data):
+        domains = {
+            'website_url': (), 'instagram_url': ('instagram.com',),
+            'tiktok_url': ('tiktok.com',), 'facebook_url': ('facebook.com', 'fb.com', 'fb.me'),
+        }
+        for field, allowed in domains.items():
+            if not data.get(field):
+                continue
+            url = urlsplit(data[field])
+            if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password:
+                raise serializers.ValidationError({field: 'Укажите обычную ссылку HTTP или HTTPS.'})
+            if allowed and not any(url.hostname == domain or url.hostname.endswith('.' + domain) for domain in allowed):
+                raise serializers.ValidationError({field: 'Укажите ссылку на профиль в этой соцсети.'})
+        return data
 
     def validate_city(self, value):
         if not City.objects.filter(name=value).exists(): raise serializers.ValidationError('Выберите существующий город.')
@@ -82,12 +103,14 @@ class CourseSerializer(serializers.Serializer):
 
 class CohortSerializer(serializers.Serializer):
     name = serializers.CharField(max_length=100)
-    teacher_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), min_length=1, max_length=4)
+    teacher_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), min_length=1)
     language = serializers.CharField(max_length=100)
     start = serializers.DateField()
     end = serializers.DateField()
     schedule = serializers.CharField(max_length=150)
     price = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0, max_value=1000000)
+    booking_fee = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0, max_value=1000000, default=0)
+    booking_fee_mode = serializers.ChoiceField(choices=['fixed', 'percent'], default='fixed')
     capacity = serializers.IntegerField(min_value=1, max_value=500)
     format = serializers.ChoiceField(choices=['offline', 'online', 'hybrid'])
     discount = serializers.DecimalField(max_digits=5, decimal_places=2, min_value=0, max_value=100, default=0)
@@ -100,6 +123,10 @@ class CohortSerializer(serializers.Serializer):
     def validate(self, data):
         from django.utils import timezone
         if data['end'] < data['start']: raise serializers.ValidationError('Дата окончания должна быть не раньше начала.')
+        if data['booking_fee_mode'] == 'fixed' and data['booking_fee'] > data['price']:
+            raise serializers.ValidationError({'booking_fee': ['Бронь не может превышать стоимость курса.']})
+        if data['booking_fee_mode'] == 'percent' and data['booking_fee'] > 100:
+            raise serializers.ValidationError({'booking_fee': ['Процент брони должен быть от 0 до 100.']})
         if data['discount'] and (not data.get('discountUntil') or data['discountUntil'] < timezone.localdate()):
             raise serializers.ValidationError('Для скидки укажите будущую дату окончания.')
         if len(data['teacher_ids']) != len(set(data['teacher_ids'])):
@@ -122,16 +149,37 @@ class TeacherSerializer(serializers.Serializer):
 
 class TrialSerializer(serializers.Serializer):
     title = serializers.CharField(max_length=150)
+    subject = serializers.CharField(max_length=100, required=False, default='')
+    result_format = serializers.ChoiceField(choices=TRIAL_RESULT_FORMATS, default='subject')
     description = serializers.CharField(max_length=2000)
     starts_at = serializers.DateTimeField()
     duration = serializers.IntegerField(min_value=30, max_value=480)
     capacity = serializers.IntegerField(min_value=1, max_value=500)
+    price = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0, max_value=1000000)
     address = serializers.CharField(max_length=250)
 
     def validate_starts_at(self, value):
         from django.utils import timezone
         if value <= timezone.now(): raise serializers.ValidationError('Выберите будущую дату и время.')
         return value
+
+
+class TrialResultFormatSerializer(serializers.Serializer):
+    result_format = serializers.ChoiceField(choices=TRIAL_RESULT_FORMATS)
+    subject = serializers.CharField(max_length=100, required=False, allow_blank=True)
+
+
+class TrialOutcomeSerializer(serializers.Serializer):
+    outcome = serializers.ChoiceField(choices=['attended', 'missed', 'publish'])
+    score = serializers.IntegerField(min_value=0, max_value=1000, required=False)
+    section_scores = serializers.DictField(
+        child=serializers.IntegerField(min_value=0, max_value=1000), required=False)
+    feedback = serializers.CharField(max_length=3000, allow_blank=True, required=False, default='')
+
+    def validate(self, data):
+        if data['outcome'] != 'publish' and ('score' in data or 'section_scores' in data or data['feedback']):
+            raise serializers.ValidationError('Баллы и комментарий сохраняются при публикации результата.')
+        return data
 
 
 class ReviewSerializer(serializers.Serializer):

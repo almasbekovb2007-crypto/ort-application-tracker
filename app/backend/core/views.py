@@ -6,11 +6,13 @@ from django.core.mail import send_mail
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connection, transaction, IntegrityError
 from django.db.models import Q
-from django.http import JsonResponse
+from django.http import FileResponse, HttpResponse, JsonResponse
 from django.middleware.csrf import get_token
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from datetime import timedelta
+import base64
+import binascii
 import json
 import logging
 import secrets
@@ -18,21 +20,22 @@ import stripe
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
-from rest_framework.decorators import api_view, authentication_classes, permission_classes, throttle_classes
+from rest_framework.decorators import api_view, authentication_classes, parser_classes, permission_classes, throttle_classes
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny
+from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from django.http import HttpResponseRedirect
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET
-from . import billing, google_auth, selectors, services
+from . import billing, google_auth, selectors, services, trial_spreadsheets
 from .errors import Conflict
-from .models import (Application, Category, Center, City, Cohort, Course, EmailCode, Language, Notification,
-    Review, Role, Teacher, TrialRegistration, TrialTest, User)
+from .models import (Application, Category, Center, CenterPhoto, City, Cohort, Course, EmailCode, Language, Notification,
+    Review, Role, StudentAvatar, Teacher, TrialRegistration, TrialTest, User)
 from .serializers import (ApplicationSerializer, CohortSerializer, ContactSerializer, CourseSerializer,
-    EmailCodeSerializer, LoginSerializer, PasswordResetSerializer, ProfileSerializer, RegisterSerializer, ReviewSerializer, TeacherSerializer, TrialSerializer, validated)
+    EmailCodeSerializer, LoginSerializer, PasswordResetSerializer, ProfileSerializer, RegisterSerializer, ReviewSerializer, TeacherSerializer, TrialOutcomeSerializer, TrialResultFormatSerializer, TrialSerializer, validated)
 
 
 class LoginThrottle(AnonRateThrottle): scope = 'login'
@@ -100,11 +103,42 @@ def health(request):
 def csrf(request): return Response({'csrfToken': get_token(request)})
 
 
+@api_view(['POST'])
+def admin_switch_role(request):
+    if (not request.user.is_authenticated or request.user.is_blocked
+            or request.user.role.name != 'admin'):
+        raise PermissionDenied('Переключатель доступен только аккаунту администратора.')
+    role_name = request.data.get('role')
+    if role_name not in {'admin', 'center', 'student'}:
+        raise ValidationError({'role': ['Некорректный режим кабинета.']})
+    center = Center.objects.filter(owner=request.user, name='Демо-центр администратора').first()
+    if role_name in {'center', 'student'} and not center:
+        raise PermissionDenied('Для демо-администратора ещё не подготовлен кабинет центра.')
+    if role_name in {'center', 'student'} and not request.session.get('admin_workspace_demo', False):
+        raise PermissionDenied('Этот режим доступен только в специально подготовленном демо-аккаунте администратора.')
+    request.session['admin_workspace_role'] = role_name
+    services.audit(request.user, 'admin_workspace_switched', role=role_name)
+    return Response({'role': role_name})
+
+
 @ensure_csrf_cookie
 @api_view(['GET'])
 @permission_classes([AllowAny])
 def bootstrap(request):
     get_token(request)
+    if request.user.is_authenticated:
+        if request.user.role.name == 'admin':
+            active = request.session.get('admin_workspace_role', 'admin')
+            if active not in {'admin', 'center', 'student'}:
+                active = 'admin'
+            if active in {'center', 'student'} and not Center.objects.filter(owner=request.user, name='Демо-центр администратора').exists():
+                active = 'admin'
+            if active in {'center', 'student'} and not request.session.get('admin_workspace_demo', False):
+                active = 'admin'
+        else:
+            # Ordinary users always keep the role stored on their own account.
+            active = request.user.role.name
+        request.user._workspace_role = active
     return Response(selectors.bootstrap(request.user))
 
 
@@ -120,6 +154,8 @@ def auth_login(request):
     if user is None: raise PermissionDenied('Неверная почта или пароль, либо доступ к аккаунту заблокирован.')
     if not user.email_verified: raise PermissionDenied('Подтвердите электронную почту по коду из письма, отправленного при регистрации.')
     login(request, user)
+    request.session['admin_workspace_role'] = 'admin'
+    request.session['admin_workspace_demo'] = bool(Center.objects.filter(owner=user, name='Демо-центр администратора').exists())
     services.audit(user, 'login')
     return Response({'user': selectors.profile(user)})
 
@@ -175,6 +211,8 @@ def auth_verify_email(request):
     record.delete()
     billing.create_customer_after_registration(user)
     login(request, user, backend='django.contrib.auth.backends.ModelBackend')
+    request.session['admin_workspace_role'] = 'admin'
+    request.session['admin_workspace_demo'] = bool(Center.objects.filter(owner=user, name='Демо-центр администратора').exists())
     return Response({'user': selectors.profile(user)}, status=201)
 
 
@@ -282,6 +320,8 @@ def auth_google_callback(request):
         logger.exception('Google sign-in failed unexpectedly')
         return HttpResponseRedirect('/?auth=google-error')
     login(request, user, backend='django.contrib.auth.backends.ModelBackend')
+    request.session['admin_workspace_role'] = 'admin'
+    request.session['admin_workspace_demo'] = bool(Center.objects.filter(owner=user, name='Демо-центр администратора').exists())
     services.audit(user, 'login', method='google')
     if created: billing.create_customer_after_registration(user)
     role = user.role.name
@@ -298,13 +338,88 @@ def me(request):
     with transaction.atomic():
         u = request.user; u.full_name = data['name']; u.phone = data['phone']
         u.city = City.objects.get(name=data['city']); u.school_name = data.get('school', u.school_name); u.save()
-        if u.role.name == 'center':
+        active_role = getattr(u, '_workspace_role', u.role.name) if u.role.name == 'admin' else u.role.name
+        if active_role == 'center':
             center = services.own_center(u)
             center.name = data['name']; center.phone = data['phone']; center.city = u.city
             center.address = data.get('address', center.address); center.description = data.get('description', center.description)
+            center.training_description = data.get('training_description', center.training_description)
+            for field in ('website_url', 'instagram_url', 'tiktok_url', 'facebook_url'):
+                if field in data:
+                    setattr(center, field, data[field])
             center.save()
         services.audit(u, 'profile_updated')
     return Response(selectors.profile(u))
+
+
+def _jpeg_payload(request):
+    encoded = request.data.get('image')
+    if not isinstance(encoded, str) or len(encoded) > 560000:
+        raise ValidationError('Выберите фотографию JPEG размером до 410 КБ после сжатия.')
+    try:
+        image = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raise ValidationError('Не удалось прочитать фотографию.')
+    if not (image.startswith(b'\xff\xd8\xff') and image.endswith(b'\xff\xd9')):
+        raise ValidationError('Не удалось прочитать фотографию JPEG.')
+    return image
+
+
+def _photo_response(image):
+    return HttpResponse(bytes(image), content_type='image/jpeg',
+        headers={'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
+
+
+@api_view(['GET', 'POST', 'DELETE'])
+def student_avatar(request):
+    services.require_role(request.user, 'student')
+    if request.method == 'GET':
+        return _photo_response(get_object_or_404(StudentAvatar, user=request.user).image)
+    if request.method == 'DELETE':
+        StudentAvatar.objects.filter(user=request.user).delete()
+    else:
+        StudentAvatar.objects.update_or_create(user=request.user, defaults={'image': _jpeg_payload(request)})
+    return Response({'ok': True})
+
+
+@api_view(['POST'])
+def center_photo_upload(request):
+    center = services.own_center(request.user)
+    kind = request.data.get('kind', 'general')
+    kinds = dict(CenterPhoto.KINDS)
+    if not isinstance(kind, str) or kind not in kinds:
+        raise ValidationError('Выберите раздел для фотографии.')
+    caption = request.data.get('caption')
+    if caption is not None and (not isinstance(caption, str) or len(caption.strip()) > 120):
+        raise ValidationError('Подпись к фотографии должна быть не длиннее 120 символов.')
+    caption = (caption or '').strip() or kinds[kind]
+    image = _jpeg_payload(request)
+    with transaction.atomic():
+        center = Center.objects.select_for_update().get(pk=center.pk)
+        if kind == 'profile':
+            center.photos.filter(kind='profile').delete()
+        elif center.photos.exclude(kind='profile').count() >= 60:
+            raise Conflict('Галерея заполнена. Удалите фотографию, чтобы добавить новую.')
+        photo = center.photos.create(image=image, caption=caption, kind=kind)
+    return Response({'id': photo.pk}, status=201)
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def center_photo(request, pk):
+    visible = Q(center__verification_status='approved')
+    if request.user.is_authenticated and not request.user.is_blocked:
+        visible |= Q(center__owner=request.user)
+        if request.user.role.name == 'admin' and getattr(request.user, '_workspace_role', 'admin') == 'admin':
+            visible = Q()
+    return _photo_response(get_object_or_404(CenterPhoto.objects.filter(visible), pk=pk).image)
+
+
+@api_view(['DELETE'])
+def center_photo_delete(request, pk):
+    center = services.own_center(request.user)
+    get_object_or_404(center.photos, pk=pk).delete()
+    return Response({'ok': True})
 
 
 @api_view(['POST'])
@@ -340,6 +455,12 @@ def application_decide(request, pk, decision):
     reason = str(request.data.get('reason', ''))[:1000]
     application = services.decide_application(request.user, pk, 'accepted' if decision == 'accept' else 'rejected', reason)
     return Response({'id': application.id, 'status': application.status})
+
+
+@api_view(['POST'])
+def application_cash_payment(request, pk):
+    payment = services.record_cash_payment(request.user, pk, request.data.get('purpose'))
+    return Response({'id': payment.id, 'amount': str(payment.amount), 'status': payment.status}, status=201)
 
 
 @api_view(['POST'])
@@ -397,10 +518,7 @@ def course_edit(request, pk):
     data = course_data(request.data)
     with transaction.atomic():
         course = get_object_or_404(Course.objects.select_for_update(), pk=pk, center=center)
-        if not data['is_comprehensive'] and any(group.teachers.count() > 1 for group in course.cohorts.all()):
-            raise ValidationError('Сначала оставьте по одному преподавателю в каждом потоке.')
         course.title = data['title']; course.description = data['description']; course.program = data['program']
-        course.is_comprehensive = data['is_comprehensive']
         course.category = Category.objects.get(name=data['subject']); course.moderation_status = 'pending'; course.rejection_reason = ''; course.save()
         services.audit(request.user, 'course_updated', course_id=course.id)
     return Response({'id': course.id, 'status': course.moderation_status})
@@ -434,21 +552,90 @@ def trial_create(request):
     center = services.own_center(request.user)
     data = validated(TrialSerializer, request.data)
     with transaction.atomic():
-        t = TrialTest.objects.create(center=center, title=data['title'], description=data['description'], starts_at=data['starts_at'], duration_minutes=data['duration'], capacity=data['capacity'], address=data['address'], price=0)
+        t = TrialTest.objects.create(center=center, title=data['title'],
+            subject=data['subject'] if data['result_format'] == 'subject' else '', result_format=data['result_format'],
+            description=data['description'], starts_at=data['starts_at'], duration_minutes=data['duration'],
+            capacity=data['capacity'], address=data['address'], price=data['price'])
         services.audit(request.user, 'trial_created', trial_id=t.id)
     return Response({'id': t.id}, status=201)
 
 
 @api_view(['POST'])
 def trial_register(request, pk):
+    trial = get_object_or_404(TrialTest, pk=pk)
+    if trial.price > 0 and not billing.payments_enabled():
+        raise billing.PaymentsUnavailable()
     r, created = services.register_trial(request.user, pk, validated(ContactSerializer, request.data))
-    return Response({'id': r.id}, status=201 if created else 200)
+    checkout_url = billing.start_trial_checkout(request.user, r.id) if trial.price > 0 and r.status == 'pending_payment' else None
+    r.refresh_from_db(fields=['status'])
+    return Response({'id': r.id, 'status': r.status, 'checkout_url': checkout_url}, status=201 if created else 200)
+
+
+@api_view(['POST'])
+def trial_registration_checkout(request, pk):
+    services.require_role(request.user, 'student')
+    registration = get_object_or_404(TrialRegistration.objects.select_related('trial_test'), pk=pk, student=request.user)
+    if registration.trial_test.price <= 0:
+        raise Conflict('Для бесплатного теста оплата не требуется.')
+    url = billing.start_trial_checkout(request.user, registration.id)
+    return Response({'url': url} if url else {'status': 'registered'})
+
+
+@api_view(['POST'])
+def trial_registration_payment_status(request, pk):
+    services.require_role(request.user, 'student')
+    status = billing.refresh_trial_payment_status(request.user, pk)
+    return Response({'status': status})
 
 
 @api_view(['POST'])
 def trial_cancel(request, pk):
     r = services.cancel_trial(request.user, pk)
     return Response({'id': r.id, 'status': r.status})
+
+
+@api_view(['GET'])
+def center_trial_participants(request, pk):
+    center = services.own_center(request.user)
+    trial = get_object_or_404(TrialTest, pk=pk, center=center)
+    participants = trial.registrations.filter(status__in=TrialRegistration.CONFIRMED_STATUSES).order_by('contact_name', 'pk')
+    return Response({'closed': timezone.now() >= trial.ends_at,
+        'participants': [{**selectors.trial_result(r), 'name': r.contact_name} for r in participants]})
+
+
+@api_view(['PATCH'])
+def center_trial_result_format(request, pk):
+    data = validated(TrialResultFormatSerializer, request.data)
+    trial = services.set_trial_result_format(request.user, pk, data)
+    return Response({'id': trial.id, 'resultFormat': trial.result_format, 'subject': trial.subject})
+
+
+@api_view(['POST'])
+def center_trial_outcome(request, pk, registration_id):
+    data = validated(TrialOutcomeSerializer, request.data)
+    registration = services.record_trial_outcome(request.user, pk, registration_id, data)
+    return Response(selectors.trial_result(registration))
+
+
+@api_view(['GET', 'POST'])
+@parser_classes([MultiPartParser])
+def center_trial_results_file(request, pk):
+    if request.method == 'GET':
+        workbook = trial_spreadsheets.export_results(request.user, pk)
+        return FileResponse(workbook, as_attachment=True, filename=f'test-{pk}-results.xlsx',
+                            content_type=trial_spreadsheets.XLSX_MIME)
+    upload = request.FILES.get('file')
+    if not upload:
+        raise ValidationError('Выберите заполненный файл Excel.')
+    return Response(trial_spreadsheets.import_results(request.user, pk, upload))
+
+
+@api_view(['GET'])
+def student_trial_results(request):
+    services.require_role(request.user, 'student')
+    registrations = TrialRegistration.objects.filter(
+        student=request.user, status__in=TrialRegistration.CONFIRMED_STATUSES)
+    return Response({'outcomes': [selectors.trial_result(r) for r in registrations]})
 
 
 @api_view(['POST'])
@@ -471,6 +658,12 @@ def moderate(request, kind, pk, decision):
         elif kind == 'courses': recipient = target.center.owner
         else: recipient = target.application.student
         services.notify(recipient, 'Результат модерации', f'{getattr(target, "name", None) or getattr(target, "title", "Отзыв")}: {"одобрено" if status == "approved" else reason}')
+        if status == 'approved' and kind == 'centers':
+            for cohort in Cohort.objects.filter(center=target, course__moderation_status='approved').select_related('course', 'center'):
+                services.notify_favoriters(cohort)
+        elif status == 'approved' and kind == 'courses':
+            for cohort in target.cohorts.select_related('course', 'center'):
+                services.notify_favoriters(cohort)
     return Response({'id': pk, 'status': status})
 
 
@@ -509,6 +702,23 @@ def notification_read(request, pk):
     return Response({'ok': True})
 
 
+@api_view(['POST'])
+def notifications_read_all(request):
+    count = Notification.objects.filter(user=request.user, is_read=False).update(is_read=True)
+    return Response({'ok': True, 'count': count})
+
+
+@api_view(['POST'])
+def favorite_set(request):
+    kind = request.data.get('kind')
+    object_id = request.data.get('id')
+    saved = request.data.get('saved')
+    if not isinstance(object_id, int) or isinstance(object_id, bool) or not isinstance(saved, bool):
+        raise ValidationError({'detail': 'Укажите объект избранного и новое состояние.'})
+    target = services.set_favorite(request.user, kind, object_id, saved)
+    return Response({'ok': True, 'id': target.pk, 'saved': saved})
+
+
 @api_view(['GET'])
 @permission_classes([AllowAny])
 def dictionary(request):
@@ -522,6 +732,12 @@ def dictionary(request):
 def application_payment(request, pk):
     services.require_role(request.user, 'student')
     return Response({'url': billing.start_checkout(request.user, pk)}, status=201)
+
+
+@api_view(['POST'])
+def application_payment_status(request, pk):
+    services.require_role(request.user, 'student')
+    return Response(billing.refresh_application_payment_status(request.user, pk))
 
 
 @api_view(['GET'])

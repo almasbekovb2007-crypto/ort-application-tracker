@@ -10,6 +10,7 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'core.middleware.AdminWorkspaceMiddleware',
     'core.middleware.RequestIdMiddleware',
 ]
 ROOT_URLCONF = 'config.urls'

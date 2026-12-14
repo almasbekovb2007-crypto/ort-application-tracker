@@ -11,15 +11,17 @@ Security rules applied throughout:
 """
 import logging
 from decimal import Decimal, ROUND_HALF_UP
+from uuid import uuid4
 
 import stripe
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework.exceptions import APIException, PermissionDenied
 
 from .errors import Conflict
-from .models import Application, CardSetup, Payment, PaymentCard, StripeCustomer, StripeWebhookEvent
+from .models import Application, CardSetup, Payment, PaymentCard, StripeCustomer, StripeWebhookEvent, TrialRegistration
 
 logger = logging.getLogger('core.billing')
 
@@ -349,28 +351,26 @@ def start_checkout(user, application_id):
     application = get_object_or_404(Application.objects.select_related('cohort__course'), pk=application_id, student=user)
     if application.status != 'accepted':
         raise Conflict('Оплата доступна после принятия заявки учебным центром.')
-    amount = application.price_snapshot
-    if amount <= 0:
+    summary = payment_summary(application)
+    if summary['balance_due'] <= 0:
         raise Conflict('Для этой заявки оплата не требуется.')
+    purpose = 'booking' if summary['booking_due'] > 0 else 'balance'
+    if purpose == 'balance' and application.booking_fee_snapshot > 0 and timezone.localdate() < application.cohort.start_date:
+        raise Conflict('Остаток курса можно оплатить после начала занятий.')
+    amount = summary['booking_due'] if purpose == 'booking' else summary['balance_due']
     currency = settings.STRIPE_CURRENCY
     row = customer_for_user(user)
     client = get_client()
-    try:
-        with transaction.atomic():
-            Payment.objects.get_or_create(application=application, defaults={
-                'user': user, 'amount': amount, 'currency': currency.upper(),
-                'idempotency_key': f'ort-payment-{application.pk}'})
-    except IntegrityError:
-        pass
     with transaction.atomic():
-        payment = Payment.objects.select_for_update().get(application=application)
-        if payment.user_id not in (None, user.pk):
+        payment = Payment.objects.select_for_update().filter(
+            application=application, method='online', purpose=purpose, status='pending',
+            amount=amount, currency=currency.upper(),
+            environment=environment, stripe_customer=row).order_by('-id').first()
+        if payment and payment.user_id != user.pk:
             raise PermissionDenied('Недостаточно прав для этого действия.')
-        if payment.status == 'succeeded':
-            raise Conflict('Эта заявка уже оплачена.')
         reusable = (payment.checkout_session_id and payment.environment == environment
                     and payment.stripe_customer_id == row.pk and payment.amount == amount
-                    and payment.currency == currency.upper())
+                    and payment.currency == currency.upper()) if payment else False
         if reusable:
             try:
                 session = client.checkout.sessions.retrieve(payment.checkout_session_id)
@@ -378,10 +378,10 @@ def start_checkout(user, application_id):
                 session = None
             if session is not None and _v(session, 'status') == 'open' and _id(_v(session, 'customer')) == row.stripe_customer_id:
                 return _v(session, 'url')
-        payment.user = user
-        payment.stripe_customer = row
-        payment.environment = environment
-        payment.amount = amount
+        if payment is None:
+            payment = Payment.objects.create(application=application, purpose=purpose, method='online', user=user,
+                stripe_customer=row, environment=environment, amount=amount, currency=currency.upper(),
+                idempotency_key=f'ort-payment-{environment}-{application.pk}-{purpose}-{uuid4().hex}')
         payment.currency = currency.upper()
         metadata = {'ort_payment_id': str(payment.pk), 'ort_user_id': str(user.pk),
                     'ort_application_id': str(application.pk), 'ort_environment': environment}
@@ -393,7 +393,7 @@ def start_checkout(user, application_id):
                 'client_reference_id': f'payment-{payment.pk}',
                 'line_items': [{'quantity': 1, 'price_data': {
                     'currency': currency, 'unit_amount': minor_units(amount, currency),
-                    'product_data': {'name': f'{course.title} — {application.cohort.name}'[:250]}}}],
+                    'product_data': {'name': f'{course.title} — {"бронь" if purpose == "booking" else "остаток курса"}'[:250]}}}],
                 'metadata': metadata,
                 'payment_intent_data': {'metadata': metadata},
                 'success_url': _url('/dashboard/student/applications?payment=done'),
@@ -418,13 +418,200 @@ def start_checkout(user, application_id):
     return session.url
 
 
-def payment_status(application):
-    payment = getattr(application, 'payment', None)
-    if application.status != 'accepted' or application.price_snapshot <= 0:
-        return 'not-required'
+def start_trial_checkout(user, registration_id):
+    """Create or reuse Stripe Checkout for a paid trial test booking."""
+    environment = current_environment()
+    currency = settings.STRIPE_CURRENCY
+    row = customer_for_user(user)
+    client = get_client()
+    with transaction.atomic():
+        registration = get_object_or_404(
+            TrialRegistration.objects.select_for_update(of=('self',)).select_related('trial_test'),
+            pk=registration_id, student=user)
+        if registration.status == 'registered':
+            return None
+        if registration.status != 'pending_payment':
+            raise Conflict('Для этой записи оплата больше не требуется.')
+        trial = registration.trial_test
+        if trial.price <= 0:
+            raise Conflict('Для бесплатного теста оплата не требуется.')
+        payment = Payment.objects.select_for_update().filter(
+            trial_registration=registration, method='online', purpose='trial', status__in=['pending', 'failed'],
+            amount=trial.price, currency=currency.upper(), environment=environment,
+            stripe_customer=row).order_by('-id').first()
+        if payment and payment.checkout_session_id:
+            try:
+                session = client.checkout.sessions.retrieve(payment.checkout_session_id)
+            except stripe.StripeError as error:
+                raise StripeTemporaryError() from error
+            if not _payment_matches(payment, session, _id(_v(session, 'customer')),
+                    _v(session, 'amount_total'), _v(session, 'currency'), environment):
+                raise StripeTemporaryError()
+            if _v(session, 'payment_status') == 'paid':
+                _mark_paid(payment, _id(_v(session, 'payment_intent')))
+                return None
+            if _v(session, 'status') == 'open':
+                return _v(session, 'url')
+            if _v(session, 'status') != 'expired':
+                raise Conflict('Stripe ещё обрабатывает платёж. Проверьте статус в разделе «Мои тесты».')
+        if payment is None:
+            payment = Payment.objects.create(application=None, trial_registration=registration,
+                purpose='trial', method='online', user=user, stripe_customer=row, environment=environment,
+                amount=trial.price, currency=currency.upper(),
+                idempotency_key=f'ort-trial-{environment}-{registration.pk}-{uuid4().hex}')
+        metadata = {'ort_payment_id': str(payment.pk), 'ort_user_id': str(user.pk),
+            'ort_trial_registration_id': str(registration.pk), 'ort_environment': environment}
+        try:
+            session = client.checkout.sessions.create(params={
+                'mode': 'payment', 'customer': row.stripe_customer_id,
+                'client_reference_id': f'trial-payment-{payment.pk}',
+                'line_items': [{'quantity': 1, 'price_data': {
+                    'currency': currency, 'unit_amount': minor_units(trial.price, currency),
+                    'product_data': {'name': f'Пробный тест — {trial.title}'[:250]}}}],
+                'metadata': metadata, 'payment_intent_data': {'metadata': metadata},
+                # Stripe requires at least 30 minutes from the moment it receives the
+                # request. Leave margin for network latency and clock skew.
+                'expires_at': int(timezone.now().timestamp()) + 60 * 60,
+                'success_url': _url(f'/dashboard/student/tests?trialPayment={registration.pk}'),
+                'cancel_url': _url('/trials?payment=cancelled'),
+            }, options={'idempotency_key': f'ort-trial-checkout-{environment}-p{payment.pk}-a{payment.attempt}'})
+        except stripe.StripeError as error:
+            if _is_definitive(error):
+                payment.attempt += 1
+            payment.failure_message = _describe(error)
+            payment.save()
+            failure = error
+        else:
+            payment.checkout_session_id = session.id
+            payment.attempt += 1
+            payment.status = 'pending'
+            payment.failure_message = ''
+            payment.save()
+            failure = None
+    if failure is not None:
+        logger.warning('Trial checkout failed for payment %s (%s)', payment.pk, payment.failure_message)
+        raise StripeTemporaryError()
+    return session.url
+
+
+def refresh_trial_payment_status(user, registration_id):
+    """Reconcile a returning student's trial registration against Stripe Checkout."""
+    registration = get_object_or_404(TrialRegistration.objects.select_related('trial_test'),
+        pk=registration_id, student=user)
+    if registration.status != 'pending_payment':
+        return registration.status
+    environment = current_environment()
+    payment = registration.payments.filter(method='online', purpose='trial',
+        environment=environment, user=user, checkout_session_id__isnull=False).exclude(checkout_session_id='').order_by('-id').first()
     if payment is None:
-        return 'unpaid'
-    return {'succeeded': 'paid', 'failed': 'payment-failed'}.get(payment.status, 'payment-pending' if payment.checkout_session_id else 'unpaid')
+        return registration.status
+    try:
+        session = get_client().checkout.sessions.retrieve(payment.checkout_session_id)
+    except stripe.StripeError:
+        logger.warning('Could not refresh Stripe status for trial payment %s', payment.pk)
+        return registration.status
+    customer = payment.stripe_customer
+    if (customer is None or customer.user_id != user.pk or customer.environment != environment
+            or not customer.stripe_customer_id
+            or _id(_v(session, 'customer')) != customer.stripe_customer_id):
+        return registration.status
+    if _v(session, 'status') == 'expired':
+        with transaction.atomic():
+            locked_registration = TrialRegistration.objects.select_for_update().get(pk=registration.pk, student=user)
+            locked_payment = Payment.objects.select_for_update().get(pk=payment.pk)
+            if locked_payment.checkout_session_id != payment.checkout_session_id:
+                return locked_registration.status
+            if locked_payment.status == 'pending':
+                locked_payment.status = 'failed'
+                locked_payment.failure_message = 'checkout_expired'
+                locked_payment.save(update_fields=['status', 'failure_message', 'updated_at'])
+            if locked_registration.status == 'pending_payment' and not locked_registration.payments.filter(status='pending').exists():
+                locked_registration.status = 'cancelled'
+                locked_registration.save(update_fields=['status'])
+            return locked_registration.status
+    if (_v(session, 'payment_status') != 'paid'
+            or not _payment_matches(payment, session, customer.stripe_customer_id,
+                _v(session, 'amount_total'), _v(session, 'currency'), environment)):
+        return registration.status
+    with transaction.atomic():
+        locked_registration = TrialRegistration.objects.select_for_update().get(pk=registration.pk, student=user)
+        locked_payment = Payment.objects.select_for_update().get(pk=payment.pk)
+        if (locked_registration.status == 'pending_payment' and locked_payment.status != 'succeeded'
+                and locked_payment.checkout_session_id == payment.checkout_session_id):
+            _mark_paid(locked_payment, _id(_v(session, 'payment_intent')))
+        locked_registration.refresh_from_db(fields=['status'])
+        return locked_registration.status
+
+
+def refresh_application_payment_status(user, application_id):
+    """Reconcile a returning student's latest course Checkout against Stripe."""
+    application = get_object_or_404(Application.objects.select_related('cohort__course'),
+        pk=application_id, student=user)
+    payment = application.payments.filter(method='online', status='pending', checkout_session_id__gt='').order_by('-id').first()
+    if payment is None:
+        return payment_summary(application)
+    environment = current_environment()
+    try:
+        session = get_client().checkout.sessions.retrieve(payment.checkout_session_id)
+    except stripe.StripeError:
+        logger.warning('Could not refresh Stripe status for course payment %s', payment.pk)
+        return payment_summary(application)
+    customer = payment.stripe_customer
+    if (customer is None or customer.user_id != user.pk or customer.environment != environment
+            or not customer.stripe_customer_id
+            or _id(_v(session, 'customer')) != customer.stripe_customer_id):
+        return payment_summary(application)
+    if _v(session, 'status') == 'expired':
+        with transaction.atomic():
+            locked = Payment.objects.select_for_update().get(pk=payment.pk)
+            if locked.status == 'pending':
+                locked.status = 'failed'
+                locked.failure_message = 'checkout_expired'
+                locked.save(update_fields=['status', 'failure_message', 'updated_at'])
+        application.refresh_from_db()
+        return payment_summary(application)
+    if (_v(session, 'payment_status') == 'paid'
+            and _payment_matches(payment, session, customer.stripe_customer_id,
+                _v(session, 'amount_total'), _v(session, 'currency'), environment)):
+        with transaction.atomic():
+            locked = Payment.objects.select_for_update().get(pk=payment.pk)
+            if locked.status == 'pending':
+                _mark_paid(locked, _id(_v(session, 'payment_intent')))
+        application.refresh_from_db()
+    return payment_summary(application)
+
+
+def payment_status(application):
+    return payment_summary(application)['status']
+
+
+def payment_summary(application):
+    payments = list(application.payments.all())
+    paid = sum((item.amount for item in payments if item.status == 'succeeded'), Decimal('0.00'))
+    # A course payment covers the booking first, then the remaining balance.
+    booking_paid = min(application.booking_fee_snapshot, paid)
+    booking_due = max(Decimal('0.00'), application.booking_fee_snapshot - booking_paid)
+    balance_due = max(Decimal('0.00'), application.price_snapshot - paid)
+    pending = next((item for item in reversed(payments) if item.status == 'pending' and item.checkout_session_id), None)
+    started = timezone.localdate() >= application.cohort.start_date
+    if application.status != 'accepted' or application.price_snapshot <= 0:
+        status = 'not-required'
+    elif balance_due <= 0:
+        status = 'paid'
+    elif pending:
+        status = 'payment-pending'
+    elif booking_due > 0:
+        status = 'booking-unpaid'
+    elif started or application.booking_fee_snapshot == 0:
+        status = 'balance-due'
+    else:
+        status = 'booking-paid'
+    return {'status': status, 'paid': paid, 'booking_due': booking_due, 'balance_due': balance_due,
+        'booking_amount': application.booking_fee_snapshot, 'booking_paid': booking_due == 0,
+        'can_pay_balance': (started or application.booking_fee_snapshot == 0) and booking_due == 0,
+        'history': [{'amount': str(item.amount), 'purpose': item.purpose, 'method': item.method,
+            'status': item.status, 'paid_at': item.paid_at.isoformat() if item.paid_at else None}
+            for item in payments]}
 
 
 # --- webhooks ----------------------------------------------------------------------
@@ -498,11 +685,23 @@ def _mark_paid(payment, transaction_id):
         return
     payment.status = 'succeeded'
     payment.failure_message = ''
+    payment.paid_at = timezone.now()
     if transaction_id:
         payment.provider_transaction_id = transaction_id
-    payment.save()
+    payment.save(update_fields=['status', 'failure_message', 'provider_transaction_id', 'paid_at', 'updated_at'])
     from .services import notify
-    notify(payment.user, 'Оплата получена', f'{payment.application.cohort.course.title}: оплата подтверждена.')
+    if payment.trial_registration_id:
+        registration = payment.trial_registration
+        if registration.status in ['attended', 'missed']:
+            return
+        registration.status = 'registered'
+        registration.save(update_fields=['status'])
+        trial = registration.trial_test
+        notify(payment.user, 'Оплата получена — вы записаны на тест',
+            f'{trial.title}: оплата {payment.amount} сом подтверждена. Дата: {timezone.localtime(trial.starts_at).strftime("%d.%m.%Y %H:%M")}.',
+            link='/dashboard/student/tests')
+    elif payment.application_id:
+        notify(payment.user, 'Оплата получена', f'{payment.application.cohort.course.title}: оплата подтверждена.')
 
 
 def _payment_matches(payment, obj, customer_id, amount, currency, environment):
@@ -529,8 +728,7 @@ def on_checkout_completed(session, environment):
             setup.setup_intent_id = intent_id
             setup.save(update_fields=['setup_intent_id', 'updated_at'])
         return
-    payment = Payment.objects.select_for_update().select_related('stripe_customer', 'application__cohort__course', 'user').filter(
-        checkout_session_id=_v(session, 'id')).first()
+    payment = _lock_payment(Payment.objects.filter(checkout_session_id=_v(session, 'id')))
     if payment is None or not _payment_matches(payment, session, customer.stripe_customer_id,
                                                _v(session, 'amount_total'), _v(session, 'currency'), environment):
         return
@@ -538,11 +736,42 @@ def on_checkout_completed(session, environment):
         _mark_paid(payment, _id(_v(session, 'payment_intent')))
 
 
+def on_checkout_expired(session, environment):
+    customer_id = _id(_v(session, 'customer'))
+    customer = _known_customer(customer_id, environment)
+    if customer is None or not _metadata_matches(session, customer):
+        return
+    payment = _lock_payment(Payment.objects.filter(
+        checkout_session_id=_v(session, 'id'), method='online', purpose='trial'))
+    if payment is None or payment.status != 'pending' or payment.user_id != customer.user_id:
+        return
+    metadata = _v(session, 'metadata') or {}
+    if _v(metadata, 'ort_payment_id') != str(payment.pk):
+        return
+    payment.status = 'failed'
+    payment.failure_message = 'checkout_expired'
+    payment.save(update_fields=['status', 'failure_message', 'updated_at'])
+    registration = payment.trial_registration
+    if registration and registration.status == 'pending_payment' and not registration.payments.filter(status='pending').exists():
+        registration.status = 'cancelled'
+        registration.save(update_fields=['status'])
+
+
+def _lock_payment(queryset):
+    # Keep lock order consistent with trial checkout and status reconciliation.
+    match = queryset.values('pk', 'trial_registration_id').first()
+    if match is None:
+        return None
+    if match['trial_registration_id']:
+        TrialRegistration.objects.select_for_update().get(pk=match['trial_registration_id'])
+    return queryset.select_for_update().filter(pk=match['pk']).first()
+
+
 def _payment_for_intent(intent):
     payment_id = _v(_v(intent, 'metadata') or {}, 'ort_payment_id')
     if not payment_id or not str(payment_id).isdigit():
         return None
-    return Payment.objects.select_for_update().select_related('stripe_customer', 'application__cohort__course', 'user').filter(pk=int(payment_id)).first()
+    return _lock_payment(Payment.objects.filter(pk=int(payment_id)))
 
 
 def on_payment_intent_succeeded(intent, environment):
@@ -572,6 +801,8 @@ HANDLERS = {
     'payment_method.attached': on_payment_method_attached,
     'payment_method.detached': on_payment_method_detached,
     'checkout.session.completed': on_checkout_completed,
+    'checkout.session.async_payment_succeeded': on_checkout_completed,
+    'checkout.session.expired': on_checkout_expired,
     'payment_intent.succeeded': on_payment_intent_succeeded,
     'payment_intent.payment_failed': on_payment_intent_failed,
 }

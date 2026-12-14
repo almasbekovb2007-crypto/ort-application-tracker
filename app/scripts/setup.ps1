@@ -12,9 +12,8 @@ $content = @(
     'POSTGRES_DB=ortCourses', 'POSTGRES_USER=ort_user',
     ('POSTGRES_PASSWORD=' + (New-LocalSecret)),
     ('DJANGO_SECRET_KEY=' + (New-LocalSecret)),
-    'APP_PORT=8088', 'DB_PORT=5445', 'SEED_EXAMPLES=1',
-    'ADMIN_EMAIL=admin@bagyt.local', ('ADMIN_PASSWORD=' + (New-LocalSecret)),
-    ('STUDENT_PASSWORD=' + (New-LocalSecret)), ('CENTER_PASSWORD=' + (New-LocalSecret))
+    'APP_PORT=8088', 'DB_PORT=5445',
+    'ADMIN_EMAIL=admin@bagyt.local', ('ADMIN_PASSWORD=' + (New-LocalSecret))
 )
 [IO.File]::WriteAllLines($envPath, $content, [Text.UTF8Encoding]::new($false))
 Write-Output 'Создан .env с индивидуальными паролями. Данные для входа находятся в этом файле.'
