@@ -1,3 +1,4 @@
+import logging
 import re
 from uuid import uuid4
 from datetime import time
@@ -9,6 +10,7 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.html import format_html
 from rest_framework.exceptions import PermissionDenied, ValidationError
+from .billing import course_checkout_active
 from .errors import Conflict
 from .models import (Application, AuditLog, Category, Center, CenterFavorite, Cohort, Course, CourseFavorite, Discount, Payment, TRIAL_GENERAL_SECTIONS,
     Language, Notification, Review, Schedule, Teacher, TrialRegistration, TrialTest)
@@ -57,12 +59,12 @@ def _email_notification(user, title, message, url):
         'Багыт · Подготовка к ОРТ в Кыргызстане</div></div></div>', title, message, action
     )
     try:
-        send_mail(f'Багыт — {title}', body, settings.DEFAULT_FROM_EMAIL,
-            [user.email], html_message=html, fail_silently=False)
-    except Exception:
+        return send_mail(f'Багыт — {title}', body, settings.DEFAULT_FROM_EMAIL,
+            [user.email], html_message=html, fail_silently=False) == 1
+    except Exception as error:
         # Keep the in-app notification even when SMTP is temporarily unavailable.
-        import logging
-        logging.getLogger('core.notifications').exception('Could not email notification to user %s', user.pk)
+        logging.getLogger('core.notifications').warning('Could not email notification to user %s (%s)', user.pk, type(error).__name__)
+        return False
 
 
 @transaction.atomic
@@ -173,11 +175,11 @@ def record_cash_payment(user, application_id, purpose):
     if purpose not in {'booking', 'balance'}:
         raise ValidationError({'purpose': ['Выберите бронь или остаток курса.']})
     application = get_object_or_404(
-        Application.objects.select_for_update().select_related('cohort__course', 'student'),
+        Application.objects.select_for_update(of=('self',)).select_related('cohort__course', 'student'),
         pk=application_id, cohort__center=center)
     if application.status != 'accepted':
         raise Conflict('Отметить оплату можно после принятия заявки.')
-    if application.payments.filter(status='pending', method='online').exists():
+    if any(course_checkout_active(payment) for payment in application.payments.all()):
         raise Conflict('У ученика есть незавершённая онлайн-оплата. Дождитесь её результата.')
     succeeded = list(application.payments.filter(status='succeeded').values_list('amount', flat=True))
     paid = sum(succeeded, Decimal('0.00'))
@@ -201,7 +203,8 @@ def record_cash_payment(user, application_id, purpose):
     audit(user, 'cash_payment_recorded', application_id=application.id, payment_id=payment.id,
         purpose=purpose, amount=str(amount))
     notify(application.student, 'Оплата получена',
-        f'{application.cohort.course.title}: центр отметил оплату {amount} сом наличными.')
+        f'{application.cohort.course.title}: центр отметил оплату {amount} сом наличными.',
+        link='/dashboard/student/applications')
     return payment
 
 
@@ -213,6 +216,8 @@ def cancel_application(user, application_id):
     application = Application.objects.select_for_update().get(pk=application_id)
     if application.status == 'cancelled': return application
     if application.status not in ['pending', 'accepted']: raise Conflict('Эту заявку нельзя отменить.')
+    if any(course_checkout_active(payment) for payment in application.payments.all()):
+        raise Conflict('Дождитесь завершения онлайн-оплаты, прежде чем отменять заявку.')
     if application.status == 'accepted' and application.payments.filter(status='succeeded').exists():
         raise Conflict('По заявке уже принята оплата. Обратитесь в учебный центр для решения вопроса о возврате.')
     application.status = 'cancelled'; application.save()

@@ -94,7 +94,7 @@
       for (const application of pendingApplications) {
         try {
           const result = await api(`applications/${application.id}/payment-status/`, 'POST', {});
-          if (result.status !== application.payment) {
+          if (result.status !== application.payment || Number(result.paid) !== Number(application.paidAmount)) {
             changed = true;
             toast(Number(result.paid) > Number(application.paidAmount) ? 'Оплата подтверждена.' : 'Статус оплаты обновлён.');
           }
@@ -169,31 +169,28 @@
     return '/dashboard/' + role + (role === 'student' ? '/profile' : '/overview');
   }
   function updateHeader() {
-    const bell = document.querySelector('.notification-link'); if (bell) bell.hidden = !session;
-    let logoutButton = $('#logout-button');
+    $('.notification-link').hidden = !session;
     const student = session?.role === 'student';
     const centerWorkspace = session?.role === 'center';
-    const headerLogout = session?.role === 'admin';
+    const admin = session?.role === 'admin';
     document.body.classList.toggle('student-session', student);
     document.body.classList.toggle('center-session', centerWorkspace);
-    $('.student-profile-link').hidden = !student;
+    document.body.classList.toggle('admin-session', admin);
+    const profileLink = $('.account-profile-link');
+    const profileLabel = admin ? 'Кабинет администратора' : 'Профиль';
+    profileLink.hidden = !student && !admin;
+    profileLink.setAttribute('aria-label', profileLabel);
+    profileLink.title = profileLabel;
     $('.student-mobile-menu').hidden = !student;
+    const workspaceMenu = $('.workspace-mobile-menu');
+    const dashboardRoute = current.path.match(/^\/dashboard\/(admin|center)(?:\/([^/]+))?$/);
+    const activeTab = dashboardRoute && dashboardRoute[1] === session?.role ? dashboardRoute[2] || 'overview' : '';
+    workspaceMenu.hidden = !admin && !centerWorkspace;
+    workspaceMenu.innerHTML = workspaceMenu.hidden ? '' : dashboardMenu(session.role, activeTab);
+    $('#navigation').setAttribute('aria-label', admin ? 'Кабинет администратора' : 'Основная навигация');
     $('.center-workspace-link').hidden = !centerWorkspace;
-    if (headerLogout && !logoutButton) {
-      logoutButton = document.createElement('button');
-      logoutButton.type = 'button';
-      logoutButton.id = 'logout-button';
-      logoutButton.className = 'btn btn-outline btn-small';
-      logoutButton.dataset.action = 'logout';
-      logoutButton.textContent = 'Выйти';
-      $('.header-actions').append(logoutButton);
-    } else if (!headerLogout && logoutButton) {
-      logoutButton.remove();
-    }
     $('.header-inner').classList.toggle('is-authenticated', Boolean(session));
-    const account = $('#account-button');
-    account.hidden = student || centerWorkspace;
-    account.textContent = headerLogout ? 'Мой кабинет ↗' : 'Войти ↗';
+    $('#account-button').hidden = Boolean(session);
     let modeSwitcher = $('#admin-mode-switcher');
     if (session?.canSwitchRole) {
       if (!modeSwitcher) {
@@ -209,7 +206,7 @@
           } catch (error) { toast(error.message); modeSwitcher.value = session.role; }
           finally { modeSwitcher.disabled = false; }
         });
-        $('.header-actions').insertBefore(modeSwitcher, $('#logout-button'));
+        $('.header-actions').append(modeSwitcher);
       }
       modeSwitcher.value = session.role; modeSwitcher.hidden = false;
     } else if (modeSwitcher) modeSwitcher.hidden = true;
@@ -433,10 +430,22 @@
       return `<article class="trial-card"><div class="trial-date"><div class="date-square"><b>${date(t.date, { day: 'numeric' }).replace(/\D/g, '')}</b>${date(t.date, { month: 'short' }).replace(/^\d+\s/, '')}</div><span class="badge">${t.price ? money(t.price) : 'Бесплатно'}</span></div><h2>${escape(t.title)}</h2><a class="center-line" href="#/center/${t.centerId}">${escape(center(t.centerId).name)} ✦</a><p>${escape(t.description)}</p><div class="trial-facts"><span>◷ ${date(t.date, { hour: '2-digit', minute: '2-digit' })}</span><span>⌖ ${escape(t.address)}</span><span>▦ ${t.duration} минут · ${Math.max(0, t.capacity - t.enrolled)} свободных мест</span></div>${paymentUnavailable ? '<p class="notice warning">Оплата временно недоступна.</p>' : ''}${button('trial-book', registered ? 'Вы записаны ✓' : paymentUnavailable ? 'Оплата недоступна' : pendingPayment ? 'Продолжить оплату' : t.price ? 'Оплатить и записаться' : 'Записаться на тест ↗', `data-id="${t.id}" ${registered || paymentUnavailable || t.enrolled >= t.capacity && !pendingPayment || new Date(t.date) < new Date() ? 'disabled' : ''}`, 'btn-green')}</article>`;
     }).join('')}</div>${!items.length ? empty('Тесты скоро появятся', 'Здесь будут ближайшие пробные тесты.', '#/trials', 'Все тесты') : ''}</div>`;
   }
+  const dashboardLinks = {
+    student: [['profile', 'Профиль'], ['applications', 'Мои заявки'], ['tests', 'Мои тесты']],
+    center: [['overview', '◎ Обзор'], ['courses', '▦ Курсы и потоки'], ['teachers', '◉ Преподаватели'],
+      ['applications', '↗ Заявки'], ['students', '◉ Ученики'], ['tests', '◷ Пробные тесты'], ['profile', '⚙ Профиль центра']],
+    admin: [['overview', '◎ Обзор'], ['centers', '◇ Центры'], ['courses', '▦ Курсы'], ['reviews', '☆ Отзывы'],
+      ['users', '◉ Пользователи'], ['payments', 'Платежи'], ['categories', '≡ Категории'], ['logs', '◷ Журнал'], ['profile', '⚙ Безопасность']],
+  };
+  function dashboardMenu(role, tab) {
+    const logoutClass = {center: 'btn btn-outline center-logout', admin: 'admin-logout'}[role] || '';
+    return dashboardLinks[role].map(([id, text]) =>
+      `<a ${tab === id ? 'class="active" aria-current="page"' : ''} href="#/dashboard/${role}/${id}">${text}</a>`).join('')
+      + `<button type="button" data-action="logout" class="${logoutClass}">Выйти</button>`;
+  }
   function dashboardShell(role, tab, body) {
     const name = role === 'center' ? center(session.centerId)?.name || 'Мой центр' : user()?.name || roleName(role);
-    const links = role === 'student' ? [['profile', 'Профиль'], ['applications', 'Мои заявки'], ['tests', 'Мои тесты']] : role === 'center' ? [['overview', '◎ Обзор'], ['courses', '▦ Курсы и потоки'], ['teachers', '◉ Преподаватели'], ['applications', '↗ Заявки'], ['students', '◉ Ученики'], ['tests', '◷ Пробные тесты'], ['profile', '⚙ Профиль центра']] : [['overview', '◎ Обзор'], ['centers', '◇ Центры'], ['courses', '▦ Курсы'], ['reviews', '☆ Отзывы'], ['users', '◉ Пользователи'], ['categories', '≡ Категории'], ['logs', '◷ Журнал']];
-    return `<div class="container dashboard-layout ${role === 'admin' ? '' : role + '-dashboard'}"><aside class="dashboard-sidebar"><div class="dashboard-user"><div class="avatar">${escape(name.slice(0, 1))}</div><b>${escape(name)}</b><small>${roleName(role)}</small></div><nav class="side-nav" aria-label="Кабинет">${[...links, ...(role === 'admin' ? [['notifications', '♧ Уведомления']] : []), ...(role === 'admin' ? [['profile', '⚙ Безопасность']] : [])].map(([id, text]) => `<a ${tab === id ? 'class="active" aria-current="page"' : ''} href="#/dashboard/${role}/${id}">${text}</a>`).join('')}<button type="button" data-action="logout" ${role === 'center' ? 'class="btn btn-outline center-logout"' : ''}>Выйти</button></nav></aside><div class="dashboard-main">${!storageAvailable ? '<p class="notice warning">Локальная память браузера недоступна. Изменения сохраняются только до закрытия страницы.</p>' : ''}${body}</div></div>`;
+    return `<div class="container dashboard-layout ${role}-dashboard"><aside class="dashboard-sidebar"><div class="dashboard-user"><div class="avatar">${escape(name.slice(0, 1))}</div><b>${escape(name)}</b><small>${roleName(role)}</small></div><nav class="side-nav" aria-label="Кабинет">${dashboardMenu(role, tab)}</nav></aside><div class="dashboard-main">${!storageAvailable ? '<p class="notice warning">Локальная память браузера недоступна. Изменения сохраняются только до закрытия страницы.</p>' : ''}${body}</div></div>`;
   }
   function dashTitle(title, description, action = '') { return `<div class="dashboard-title"><div><h1>${title}</h1><p>${description}</p></div>${action}</div>`; }
   function stats(values) { return `<div class="stat-grid">${values.map(([title, value]) => `<div class="stat"><span>${title}</span><b>${value}</b></div>`).join('')}</div>`; }
@@ -446,12 +455,16 @@
     const accepted = a.status === 'accepted';
     const fee = Number(a.bookingAmount || 0), balance = Number(a.balanceDue || 0), paid = Number(a.paidAmount || 0);
     const paymentInfo = accepted ? `<p>Бронь: ${fee > 0 ? money(fee) : 'не требуется'} · ${fee > 0 ? (a.bookingPaid ? 'оплачена' : 'ожидает оплаты') : ''}</p><p>Получено: ${money(paid)} · Остаток: ${money(balance)}</p><p>${badge(a.payment)}</p>${(a.paymentHistory || []).filter(payment => payment.status === 'succeeded').map(payment => `<p class="filter-caption">${payment.purpose === 'booking' ? 'Бронь' : 'Оплата курса'} · ${payment.method === 'cash' ? 'наличные' : 'онлайн'} · ${money(payment.amount)}</p>`).join('')}` : '';
-    const centerPaymentAction = asCenter && accepted && Number(a.bookingDue) > 0
+    const canRecordCash = asCenter && accepted && !a.onlineCheckoutActive;
+    const centerPaymentAction = canRecordCash && Number(a.bookingDue) > 0
       ? button('cash-payment', 'Отметить бронь наличными', `data-id="${a.id}" data-purpose="booking"`, 'btn-green')
-      : asCenter && accepted && a.canPayBalance && balance > 0
+      : canRecordCash && a.canPayBalance && balance > 0
         ? button('cash-payment', 'Отметить оплату остатка', `data-id="${a.id}" data-purpose="balance"`, 'btn-green') : '';
+    const bookingDue = Number(a.bookingDue) > 0;
+    const paymentLabel = a.payment === 'payment-pending' ? 'Продолжить онлайн-оплату'
+      : bookingDue ? 'Оплатить бронь онлайн' : 'Оплатить остаток онлайн';
     const studentPaymentAction = !asCenter && accepted && db.paymentsEnabled && (Number(a.bookingDue) > 0 || a.canPayBalance && balance > 0)
-      ? button('pay-application', Number(a.bookingDue) > 0 ? 'Оплатить бронь онлайн' : 'Оплатить остаток онлайн', `data-id="${a.id}"`, 'btn-green') : '';
+      ? button('pay-application', paymentLabel, `data-id="${a.id}" data-purpose="${bookingDue ? 'booking' : 'balance'}"`, 'btn-green') : '';
     return `<article class="application-row"><div>${badge(a.status)}<h3>${escape(asCenter ? a.name : item?.title)}</h3><p>${escape(asCenter ? item?.title + ' · ' + a.phone : center(a.centerId)?.name)} · ${escape(group?.name)}</p><p>${escape(group?.schedule)} · Подана ${date(a.created)}</p><p>Стоимость программы: ${money(a.price)}</p>${paymentInfo}${a.comment ? `<p>Комментарий: ${escape(a.comment)}</p>` : ''}${a.reason ? `<p>Решение центра: ${escape(a.reason)}</p>` : ''}</div><div class="application-actions">${asCenter ? (a.status === 'pending' ? button('decide', 'Принять', `data-id="${a.id}" data-status="accepted"`, 'btn-green') + button('reject-application', 'Отклонить', `data-id="${a.id}"`, 'btn-danger') : centerPaymentAction) : (['pending','accepted'].includes(a.status) ? button('cancel-application','Отменить',`data-id="${a.id}"`) : '') + (accepted && !db.reviews.some(r => r.applicationId === a.id) ? button('review','Оставить отзыв',`data-id="${a.id}"`) : '') + (accepted ? button('confirmation','Подтверждение',`data-id="${a.id}"`) : '') + studentPaymentAction}</div></article>`;
   }
 
@@ -593,7 +606,9 @@
     const courseSpend = Number(db.studySpending?.courses || 0);
     const trialSpend = Number(db.studySpending?.tests || 0);
     const totalSpend = courseSpend + trialSpend;
-    const totalTime = testMinutes + preparation;
+    const courseTime = db.courseAttendance?.minutes || 0;
+    const attendedLessons = db.courseAttendance?.lessons || 0;
+    const totalTime = courseTime + testMinutes + preparation;
     return `<div class="student-progress">
       <section class="panel progress-panel"><h3>Результаты по предметам</h3>
         ${subjects.size ? `<div class="subject-progress">${[...subjects.values()].map(({subject, scores}) => {
@@ -612,9 +627,10 @@
         <p class="muted">Подтверждённые онлайн и наличные оплаты.</p>
       </section>
       <section class="panel progress-panel"><h3>Учебное время</h3><strong class="progress-total">${durationLabel(totalTime)}</strong>
-        ${progressBar('Пройденные тесты', testMinutes, totalTime, durationLabel(testMinutes))}
+        ${progressBar('Занятия на курсах', courseTime, totalTime, durationLabel(courseTime))}
+        ${progressBar('Пройденные тесты', testMinutes, totalTime, durationLabel(testMinutes), 'progress-secondary')}
         ${progressBar('Записанная подготовка', preparation, totalTime, durationLabel(preparation), 'progress-secondary')}
-        <p class="muted">По длительности тестов и времени подготовки, которое вы внесли.</p>
+        <p class="muted"><span>Подтверждённые посещения занятий:</span> ${attendedLessons}.</p>
       </section>
     </div>`;
   }
@@ -870,15 +886,82 @@
       ? fields.reduce((sum, field) => sum + Number(field.value), 0) : '—';
     form.querySelector('output').value = total;
   }
+  function attendancePage(courses, applications) {
+    const groups = courses.flatMap(item => item.cohorts.map(group => [group.id, `${item.title} · ${group.name}`]));
+    const selected = current.params.get('cohort');
+    if (selected) {
+      const group = groups.find(([id]) => id === Number(selected));
+      if (!group) return notFound();
+      return `<a class="text-link" href="#/dashboard/center/students">← Ученики</a>
+        ${dashTitle('Журнал посещаемости', escape(group[1]))}
+        <section id="course-attendance" class="panel" data-cohort="${group[0]}">
+          <p role="status">Загружаем посещаемость…</p>
+        </section>`;
+    }
+    return dashTitle('Твои ученики', 'В списке только принятые заявки этого центра.')
+      + (groups.length ? `<section class="panel"><h2>Посещаемость занятий</h2>
+        <form id="attendance-cohort" class="lesson-picker">
+          <label>Курс и поток<select name="cohort" required>${optionList(groups, '', 'Выберите поток')}</select></label>
+          <button type="submit" class="btn btn-green">Открыть журнал</button>
+        </form></section>` : '')
+      + `<div class="panel">${table(['Ученик', 'Телефон', 'Курс и поток', 'Дата заявки'], applications.filter(a => a.status === 'accepted').map(a =>
+        `<tr><td>${escape(a.name)}</td><td>${escape(a.phone)}</td><td>${escape(course(a.courseId)?.title)}<br>
+        <span class="muted">${escape(ORT.findCohort(db, a.cohortId)?.cohort.name)}</span></td><td>${date(a.created)}</td></tr>`))}</div>`;
+  }
+  const attendancePath = (cohort, day, start) => '/dashboard/center/students?' + new URLSearchParams(
+    day ? {cohort, date: day, start_time: start} : {cohort});
+  async function loadAttendance(panel) {
+    const params = new URLSearchParams();
+    for (const field of ['date', 'start_time']) {
+      if (current.params.get(field)) params.set(field, current.params.get(field));
+    }
+    try {
+      const data = await api(`center/cohorts/${Number(panel.dataset.cohort)}/attendance/?${params}`);
+      if (panel.isConnected) renderAttendance(panel, data);
+    } catch (error) {
+      if (panel.isConnected) panel.innerHTML = `<p role="alert">${escape(error.message)}</p>${button('retry', 'Повторить')}`;
+    }
+  }
+  function renderAttendance(panel, data) {
+    const marks = [['unmarked', 'Без отметки'], ['attended', 'Присутствовал'], ['missed', 'Не присутствовал']];
+    panel.innerHTML = `<form id="attendance-date" class="lesson-picker" data-cohort="${panel.dataset.cohort}">
+      <label>Дата занятия<input type="date" name="date" required max="${escape(data.today)}" value="${escape(data.date)}"></label>
+      <label>Время начала<input type="time" name="start_time" required value="${escape(data.startTime)}"></label>
+      <button type="submit" class="btn btn-outline">Открыть занятие</button>
+    </form>
+    ${data.lessons.length ? `<details class="lesson-history"><summary>Последние занятия</summary><div>
+      ${data.lessons.map(lesson => `<a class="btn btn-small btn-outline" href="#${escape(attendancePath(panel.dataset.cohort, lesson.date, lesson.startTime))}">
+        ${date(lesson.date)} · ${escape(lesson.startTime)}</a>`).join('')}
+    </div></details>` : ''}
+    ${data.available && data.canSave ? `<form id="attendance-marks" data-date="${escape(data.date)}" data-start="${escape(data.startTime)}">
+      <div class="lesson-picker"><label>Длительность в минутах
+        <input name="duration_minutes" type="number" inputmode="numeric" min="1" max="1440" required
+          value="${escape(data.durationMinutes)}" data-original="${data.saved ? escape(data.durationMinutes) : ''}">
+      </label></div>
+      ${data.students.length ? `<div class="lesson-students">${data.students.map(student => `<label><span translate="no">${escape(student.name)}</span>
+        <select name="student-${student.id}" data-application="${student.id}" data-original="${student.status}">
+          ${marks.map(([status, label]) => `<option value="${status}" ${status === student.status ? 'selected' : ''}>${label}</option>`).join('')}
+        </select></label>`).join('')}</div>` : '<p class="muted">В этот поток пока никто не зачислен.</p>'}
+      <div class="form-error" role="alert"></div><button class="btn btn-green" type="submit">Сохранить посещаемость</button>
+    </form>` : `<p class="notice">${data.canSave ? 'Выберите дату и время занятия в пределах обучения потока.' : 'Отметки доступны после одобрения центра.'}</p>`}`;
+  }
   function centerDashboard(tab) {
-    const c = center(session.centerId); if (!c) return notFound();
+    const c = center(session.centerId);
+    if (!c) {
+      return dashboardShell('center', 'profile', dashTitle('Профиль центра', 'Заполните профиль центра для проверки администратором.')
+        + profileForm(true));
+    }
     const courses = db.courses.filter(x => x.centerId === c.id), applications = db.applications.filter(a => a.centerId === c.id).slice().reverse();
     let body = '';
-    const verifyNote = c.status !== 'approved' ? `<p class="notice warning">${c.status === 'pending' ? 'Профиль центра на проверке.' : 'Профиль центра отклонён.'} Курсы появятся в публичном каталоге после одобрения центра и курса администратором.</p>` : '';
+    const needsAddress = c.status === 'pending' && !c.address;
+    const verifyNote = needsAddress
+      ? '<p class="notice warning"><a href="#/dashboard/center/profile">Заполните профиль центра для проверки администратором.</a></p>'
+      : c.status !== 'approved' ? `<p class="notice warning">${c.status === 'pending' ? 'Профиль центра на проверке.' : 'Профиль центра отклонён.'} Курсы появятся в публичном каталоге после одобрения центра и курса администратором.</p>` : '';
+    if (tab === 'profile' && needsAddress) return dashboardShell('center', tab, profileForm(true));
     if (tab === 'profile') body = verifyNote + centerProfileHeader(c, true) + centerGalleryEditor(c);
     else if (tab === 'courses') body = dashTitle('Курсы и потоки', 'Программы, расписание и набор в группы.', button('course-form', '+ Создать курс', '', 'btn-green')) + verifyNote + (courses.length ? courses.map(item => `<section class="panel"><div class="row-between"><h2>${escape(item.title)}</h2>${badge(item.moderation, item.moderation === 'pending' ? 'На модерации' : undefined)}</div><p class="muted">${escape(item.subject)}</p>${table(['Поток', 'Условия', 'Места', 'Статус', 'Действия'], item.cohorts.map(g => `<tr><td><strong>${escape(g.name)}</strong>${escape(g.schedule)}<br><small>Преподаватели: ${escape((g.teachers || []).map(t => t.name).join(', ') || g.teacher)}</small></td><td>${money(ORT.price(g))}<br>${escape(g.language)} · ${ORT.formats[g.format]}</td><td>${g.enrolled} / ${g.capacity}</td><td>${badge(g.status)}</td><td>${button('cohort-form', 'Изменить', `data-course="${item.id}" data-id="${g.id}"`)}${button('toggle-cohort', g.status === 'open' ? 'Закрыть набор' : 'Открыть набор', `data-id="${g.id}"`)}</td></tr>`))}<div class="form-actions">${button('cohort-form', '+ Добавить поток', `data-course="${item.id}"`, 'btn-soft')}${button('course-edit', 'Редактировать программу', `data-id="${item.id}"`)}</div></section>`).join('') : empty('Создай первую программу', 'Добавь курс и поток, затем отправь на модерацию.', '#/dashboard/center/courses', 'К управлению курсами'));
     else if (tab === 'teachers') body = dashTitle('Преподаватели', 'Команда центра и предметы, которые она ведёт.', button('teacher-form', '+ Добавить преподавателя', '', 'btn-green')) + (db.teachers.length ? `<section class="panel">${table(['Преподаватель', 'Предметы', 'Стаж', 'Описание', 'Действия'], db.teachers.map(t => `<tr><td><strong>${escape(t.name)}</strong></td><td>${escape((t.subjects || []).join(', '))}</td><td>${t.experience} лет</td><td>${escape(t.description || '—')}</td><td>${button('teacher-form', 'Изменить', `data-id="${t.id}"`)}</td></tr>`))}</section>` : empty('Добавьте первого преподавателя', 'Укажите предметы, стаж и краткое описание. Затем его можно будет выбрать для потока.', '#/dashboard/center/teachers', 'Преподаватели'));
-    else if (tab === 'students') body = dashTitle('Твои ученики', 'В списке только принятые заявки этого центра.') + `<div class="panel">${table(['Ученик', 'Телефон', 'Курс и поток', 'Дата заявки'], applications.filter(a => a.status === 'accepted').map(a => `<tr><td>${escape(a.name)}</td><td>${escape(a.phone)}</td><td>${escape(course(a.courseId)?.title)}<br><span class="muted">${escape(ORT.findCohort(db, a.cohortId)?.cohort.name)}</span></td><td>${date(a.created)}</td></tr>`))}<p class="notice spacer-top">Здесь отображаются абитуриенты с принятыми заявками на потоки вашего центра.</p></div>`;
+    else if (tab === 'students') body = attendancePage(courses, applications);
     else if (tab === 'tests') body = current.params.has('trial')
       ? centerTrialPage(c, current.params.get('trial')) : centerTrialList(c) + verifyNote;
     else if (tab === 'overview') {
@@ -891,12 +974,87 @@
     }
     return dashboardShell('center', tab, body);
   }
+  const ledgerLabels = {
+    status: {pending: 'Ожидает оплаты', succeeded: 'Оплачено', failed: 'Ошибка оплаты'},
+    method: {online: 'Онлайн', cash: 'Наличные'},
+    purpose: {booking: 'Бронь', balance: 'Оплата курса', trial: 'Пробный тест'},
+    environment: {test: 'Тестовый Stripe', live: 'Рабочий Stripe'},
+  };
+  function adminPaymentsPage() {
+    const select = (field, label) => `<label>${label}<select name="${field}">
+      ${optionList(Object.entries(ledgerLabels[field]), current.params.get(field))}</select></label>`;
+    return dashTitle('Реестр платежей', 'Бронь, остаток курса и оплата пробных тестов.')
+      + `<form id="payment-ledger-filter" class="panel ledger-filters">
+        <label class="ledger-query">Поиск<input name="q" type="search" maxlength="150"
+          placeholder="Номер платежа, ученик, курс или центр" value="${escape(current.params.get('q'))}"></label>
+        ${select('status', 'Статус')}${select('method', 'Способ оплаты')}
+        ${select('purpose', 'Назначение')}${select('environment', 'Режим Stripe')}
+        <div class="form-actions"><button class="btn btn-green" type="submit">Найти</button>
+          <a class="btn btn-outline" href="#/dashboard/admin/payments">Сбросить</a></div>
+      </form>
+      <section class="panel" id="payment-ledger" aria-label="Платежи"><p role="status">Загружаем платежи…</p></section>`;
+  }
+  function paymentLedgerPath(values, page = 1) {
+    const params = new URLSearchParams();
+    for (const field of ['q', ...Object.keys(ledgerLabels)]) {
+      if (values[field]?.trim()) params.set(field, values[field].trim());
+    }
+    if (page !== 1) params.set('page', page);
+    return '/dashboard/admin/payments' + (params.size ? '?' + params : '');
+  }
+  async function loadAdminPayments(panel) {
+    const values = Object.fromEntries(current.params);
+    const params = paymentLedgerPath(values, values.page ? Number(values.page) : 1).split('?')[1] || '';
+    let data;
+    try { data = await api('admin/payments/' + (params ? '?' + params : '')); }
+    catch (error) {
+      if (panel.isConnected) panel.innerHTML = `<p role="alert">${escape(error.message)}</p>${button('retry', 'Повторить')}`;
+      return;
+    }
+    if (!panel.isConnected) return;
+    const pageLink = (label, page) => `<a class="btn btn-small btn-outline" href="#${escape(paymentLedgerPath(values, page))}">${label}</a>`;
+    const time = timestamp => date(timestamp, {year: 'numeric', hour: '2-digit', minute: '2-digit'});
+    panel.innerHTML = data.payments.length ? `<p class="muted"><span>Найдено платежей:</span> ${data.total}</p>
+      ${data.payments.map(payment => {
+        const channel = [ledgerLabels.method[payment.method], ledgerLabels.environment[payment.environment]].filter(Boolean).join(' · ');
+        const amount = payment.currency.toUpperCase() === 'KGS' ? money(payment.amount)
+          : new Intl.NumberFormat(window.BagytPreferences?.locale || 'ru-RU').format(payment.amount) + ' ' + payment.currency;
+        return `<article class="ledger-entry">
+          <div><small class="muted">№ ${payment.id} · ${escape(time(payment.createdAt))}</small>
+            <h3 translate="no">${escape(payment.title)}</h3><p class="muted" translate="no">${escape(payment.center)} · ${escape(payment.payer)}</p></div>
+          <div><span>${escape(ledgerLabels.purpose[payment.purpose])}</span><p class="muted">${escape(channel)}</p>
+            ${payment.recordedBy ? `<small class="muted"><span>Отметил:</span> <span translate="no">${escape(payment.recordedBy)}</span></small>` : ''}</div>
+          <div class="ledger-amount"><strong>${escape(amount)}</strong>
+            <span class="badge ledger-${escape(payment.status)}">${escape(ledgerLabels.status[payment.status])}</span>
+            ${payment.paidAt ? `<small class="muted">${escape(time(payment.paidAt))}</small>` : ''}</div>
+        </article>`;
+      }).join('')}
+      ${data.pages > 1 ? `<div class="ledger-pages">
+        ${data.page > 1 ? pageLink('Назад', data.page - 1) : ''}
+        <span>${data.page} / ${data.pages}</span>
+        ${data.page < data.pages ? pageLink('Далее', data.page + 1) : ''}
+      </div>` : ''}` : '<p class="muted">Платежи не найдены.</p>';
+  }
+  function adminUsersPage() {
+    const rows = db.users.map(account => `<tr>
+      <td class="admin-user-name"><strong translate="no">${escape(account.name)}</strong></td>
+      <td class="admin-user-contacts" translate="no">${[account.email, account.phone].filter(Boolean).map(escape).join('<br>')}</td>
+      <td class="admin-user-role">${roleName(account.role || 'student')}</td>
+      <td class="admin-user-status">${badge(account.blocked ? 'blocked' : 'approved', account.blocked ? 'Заблокирован' : 'Активен')}</td>
+      <td class="admin-user-action">${account.role !== 'admin'
+        ? button('block-user', account.blocked ? 'Разблокировать' : 'Заблокировать', `data-id="${escape(account.id)}"`)
+        : '—'}</td>
+    </tr>`);
+    return dashTitle('Пользователи', 'Управление доступом абитуриентов и представителей центров.')
+      + `<div class="panel admin-users">${table(['Пользователь', 'Контакты', 'Роль', 'Доступ', 'Действия'], rows)}</div>`;
+  }
   function adminDashboard(tab) {
+    if (tab === 'payments') return dashboardShell('admin', tab, adminPaymentsPage());
     let body = '';
     if (tab === 'centers') body = dashTitle('Проверка центров', 'Публикация профилей после проверки администратором.') + `<div class="panel">${table(['Центр', 'Контакты', 'Статус', 'Решение'], db.centers.map(c => `<tr><td><strong>${escape(c.name)}</strong>${escape(c.city)}, ${escape(c.address)}</td><td>${escape(c.phone)}</td><td>${badge(c.status, c.status === 'approved' ? 'Подтверждён' : c.status === 'pending' ? 'На проверке' : 'Отклонён')}</td><td>${c.status !== 'approved' ? button('moderate', 'Подтвердить', `data-kind="centers" data-id="${c.id}" data-status="approved"`, 'btn-green') : ''}${c.status !== 'rejected' ? button('moderate', 'Отклонить', `data-kind="centers" data-id="${c.id}" data-status="rejected"`, 'btn-danger') : ''}</td></tr>`))}</div>`;
     else if (tab === 'courses') body = dashTitle('Модерация курсов', 'В каталог попадают только одобренные программы подтверждённых центров.') + `<div class="panel">${table(['Программа', 'Центр', 'Статус', 'Решение'], db.courses.map(c => `<tr><td><strong>${escape(c.title)}</strong>${escape(c.description)}<br><small>${escape(c.program.join(' · '))}</small></td><td>${escape(center(c.centerId)?.name)}</td><td>${badge(c.moderation, c.moderation === 'pending' ? 'На модерации' : undefined)}</td><td>${c.moderation !== 'approved' ? button('moderate', 'Одобрить', `data-kind="courses" data-id="${c.id}" data-status="approved"`, 'btn-green') : ''}${c.moderation !== 'rejected' ? button('moderate', 'Отклонить', `data-kind="courses" data-id="${c.id}" data-status="rejected"`, 'btn-danger') : ''}</td></tr>`))}</div>`;
     else if (tab === 'reviews') body = dashTitle('Модерация отзывов', 'Отзывы привязаны к принятым заявкам абитуриентов.') + `<div class="panel">${table(['Автор и курс', 'Отзыв', 'Статус', 'Решение'], db.reviews.map(r => `<tr><td><strong>${escape(r.name)}</strong>${escape(course(r.courseId)?.title)}</td><td><span class="star">${'★'.repeat(r.rating)}</span><br>${escape(r.text)}</td><td>${badge(r.status, r.status === 'pending' ? 'На модерации' : undefined)}</td><td>${r.status !== 'approved' ? button('moderate', 'Опубликовать', `data-kind="reviews" data-id="${escape(r.id)}" data-status="approved"`, 'btn-green') : ''}${r.status !== 'rejected' ? button('moderate', 'Отклонить', `data-kind="reviews" data-id="${escape(r.id)}" data-status="rejected"`, 'btn-danger') : ''}</td></tr>`))}</div>`;
-    else if (tab === 'users') body = dashTitle('Пользователи', 'Управление доступом абитуриентов и представителей центров.') + `<div class="panel">${table(['Пользователь', 'Контакты', 'Роль', 'Доступ', 'Действия'], db.users.map(u => `<tr><td>${escape(u.name)}</td><td>${escape(u.email)}<br>${escape(u.phone)}</td><td>${roleName(u.role || 'student')}</td><td>${badge(u.blocked ? 'blocked' : 'approved', u.blocked ? 'Заблокирован' : 'Активен')}</td><td>${u.role !== 'admin' ? button('block-user', u.blocked ? 'Разблокировать' : 'Заблокировать', `data-id="${escape(u.id)}"`) : '—'}</td></tr>`))}</div>`;
+    else if (tab === 'users') body = adminUsersPage();
     else if (tab === 'categories') body = dashTitle('Категории', 'Направления подготовки для фильтров и новых курсов.') + `<div class="panel"><form id="category-form" class="results-query"><input name="name" required maxlength="80" placeholder="Название категории" aria-label="Название категории"><button class="btn btn-green" type="submit">Добавить</button></form>${table(['Направление', 'Курсов', 'Действия'], db.categories.map((name, index) => `<tr><td>${escape(name)}</td><td>${db.courses.filter(c => c.subject === name).length}</td><td>${button('remove-category', 'Удалить', `data-index="${index}" ${db.courses.some(c => c.subject === name) ? 'disabled title="Категория используется курсами"' : ''}`)}</td></tr>`))}</div>`;
     else if (tab === 'logs') body = dashTitle('Журнал действий', 'Последние 150 событий платформы.') + `<div class="panel">${table(['Время', 'Кто', 'Действие', 'Объект'], db.logs.map(l => `<tr><td>${date(l.date, { hour: '2-digit', minute: '2-digit' })}</td><td>${escape(l.actor)}</td><td>${escape(l.action)}</td><td>${escape(l.details)}</td></tr>`))}</div>`;
     else {
@@ -908,7 +1066,7 @@
   function dashboard(role, tab = 'overview') {
     if (!['student', 'center', 'admin'].includes(role)) return notFound();
     if (!session || session.role !== role || !user() || user().blocked) return `<div class="container section">${empty('Это твой рабочий кабинет', 'Войдите в аккаунт нужной роли, чтобы продолжить.', '#/', 'На главную')}<div class="text-center spacer-top">${button('workspace', 'Войти: ' + roleName(role), `data-role="${role}"`, 'btn-green')}</div></div>`;
-    const allowed = { student: ['overview', 'applications', 'tests', 'cards', 'profile', 'notifications'], center: ['overview', 'courses', 'teachers', 'applications', 'students', 'tests', 'profile', 'notifications'], admin: ['overview', 'centers', 'courses', 'reviews', 'users', 'categories', 'logs', 'profile', 'notifications'] };
+    const allowed = { student: ['overview', 'applications', 'tests', 'cards', 'profile', 'notifications'], center: ['overview', 'courses', 'teachers', 'applications', 'students', 'tests', 'profile', 'notifications'], admin: ['overview', 'centers', 'courses', 'reviews', 'users', 'payments', 'categories', 'logs', 'profile', 'notifications'] };
     if (!allowed[role].includes(tab)) return notFound();
     if (tab === 'notifications') return dashboardShell(role, tab, notificationsPage());
     if (role === 'admin' && tab === 'profile') return dashboardShell(role, tab, dashTitle('Безопасность аккаунта', 'Изменение пароля администратора.') + passwordForm());
@@ -936,6 +1094,7 @@
     toggle.setAttribute('aria-expanded', 'false');
     toggle.setAttribute('aria-label', 'Открыть меню');
   }
+  matchMedia('(max-width: 850px)').addEventListener('change', closeNavigation);
   function scheduleTrialResultRefresh() {
     clearTimeout(trialResultTimer);
     if (session?.role !== 'student' || !db.trialRegistrations.length
@@ -1007,6 +1166,10 @@
     const participants = $('#center-trial-participants');
     centerTrialState = null;
     if (participants) loadCenterTrialParticipants(participants);
+    const attendance = $('#course-attendance');
+    if (attendance) loadAttendance(attendance);
+    const ledger = $('#payment-ledger');
+    if (ledger) loadAdminPayments(ledger);
     updateTabbar(); watchBookBar(); scheduleTrialClock(); scheduleTrialResultRefresh();
     closeNavigation();
   }
@@ -1257,7 +1420,18 @@
       else if (action === 'cancel-trial') confirmAction('Отменить запись на тест?','Место станет доступно другим участникам.','confirm-cancel-trial',id);
       else if (action === 'add-card' || action === 'pay-application') {
         requireRole('student'); element.disabled = true;
-        try { const result = await api(action === 'add-card' ? 'billing/cards/setup/' : `applications/${Number(id)}/payments/`, 'POST', {}); if (!/^https:\/\/checkout\.stripe\.com\//.test(result.url || '')) throw new Error('Не удалось открыть страницу оплаты Stripe.'); toast('Переходим на защищённую страницу Stripe…'); location.assign(result.url); }
+        try {
+          const isCourse = action === 'pay-application';
+          const route = isCourse ? `applications/${Number(id)}/payments/` : 'billing/cards/setup/';
+          const result = await api(route, 'POST', isCourse ? {purpose: element.dataset.purpose} : {});
+          if (!/^https:\/\/checkout\.stripe\.com\//.test(result.url || '')) throw new Error('Не удалось открыть страницу оплаты Stripe.');
+          toast('Переходим на защищённую страницу Stripe…');
+          location.assign(result.url);
+        }
+        catch (error) {
+          if (action === 'pay-application') await refresh().catch(() => {});
+          throw error;
+        }
         finally { element.disabled = false; }
       }
       else if (action === 'cash-payment') confirmAction('Подтвердить наличную оплату?', `Отметить ${element.dataset.purpose === 'booking' ? 'бронь' : 'остаток курса'} оплаченной наличными? Используйте это действие после получения денег центром.`, 'confirm-cash-payment', id, `data-purpose="${escape(element.dataset.purpose)}"`);
@@ -1325,6 +1499,7 @@
     const values=Object.fromEntries(new FormData(form)),id=form.dataset.id,errorBox=form.querySelector('.form-error');if(errorBox)errorBox.textContent='';
     try{
       if(form.id==='hero-search'){location.hash=queryURL(values);return;}
+      if (form.id === 'payment-ledger-filter') { navigate(paymentLedgerPath(values)); return; }
       if(form.id==='filters-form'||form.id==='catalog-search'){clearTimeout(liveTimer);liveFilter();const panel=$('#filters-panel');if(panel?.classList.contains('open')){panel.classList.remove('open');$('.mobile-filters')?.setAttribute('aria-expanded','false');}if(form.id==='filters-form')$('.results-top')?.scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'start'});return;}
       if(form.id==='auth-form'){
         const callback=afterLogin;afterLogin=null;
@@ -1360,6 +1535,25 @@
         toast('Профиль сохранён.');
       }
       else if(form.id==='password-form'){await api('auth/password/','POST',values);form.reset();toast('Пароль изменён.');}
+      else if (form.id === 'attendance-cohort') {
+        navigate(attendancePath(values.cohort));
+      } else if (form.id === 'attendance-date') {
+        navigate(attendancePath(form.dataset.cohort, values.date, values.start_time));
+      } else if (form.id === 'attendance-marks') {
+        const panel = form.closest('#course-attendance');
+        const marks = [...form.querySelectorAll('[data-application]')]
+          .filter(select => select.value !== select.dataset.original)
+          .map(select => ({application_id: Number(select.dataset.application), status: select.value}));
+        const payload = {date: form.dataset.date, start_time: form.dataset.start, marks};
+        if (values.duration_minutes !== form.elements.duration_minutes.dataset.original) {
+          payload.duration_minutes = Number(values.duration_minutes);
+        }
+        const data = await api(`center/cohorts/${Number(panel.dataset.cohort)}/attendance/`, 'POST', payload);
+        if (panel.isConnected) {
+          renderAttendance(panel, data);
+          toast('Посещаемость сохранена.');
+        }
+      }
       else if (form.id === 'center-trial-format-form') {
         await mutate(`center/trial-tests/${Number(id)}/result-format/`, 'PATCH', values);
         toast('Формат теста сохранён.');
@@ -1433,7 +1627,9 @@
   $('#modal').addEventListener('close',()=>{clearEmailCodeTimer();afterLogin=null;});
   window.addEventListener('hashchange', async () => {
     if (!registrationIsOpen()) closeModal();
-    const cached = !$('#modal').open && db.courses.length;
+    const page = location.hash.split('?')[0];
+    const formPage = ['#/dashboard/center/students', '#/dashboard/admin/payments'].includes(page);
+    const cached = !$('#modal').open && db.courses.length && !formPage;
     if (cached) { render(); scrollTo(0, 0); $('#main').focus({preventScroll:true}); }
     document.documentElement.classList.add('is-loading');
     try {

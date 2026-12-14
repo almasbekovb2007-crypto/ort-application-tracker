@@ -30,12 +30,12 @@ from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from django.http import HttpResponseRedirect
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET
-from . import billing, google_auth, selectors, services, trial_spreadsheets
+from . import attendance, billing, google_auth, selectors, services, trial_spreadsheets
 from .errors import Conflict
 from .models import (Application, Category, Center, CenterPhoto, City, Cohort, Course, EmailCode, Language, Notification,
     Review, Role, StudentAvatar, Teacher, TrialRegistration, TrialTest, User)
-from .serializers import (ApplicationSerializer, CohortSerializer, ContactSerializer, CourseSerializer,
-    EmailCodeSerializer, LoginSerializer, PasswordResetSerializer, ProfileSerializer, RegisterSerializer, ReviewSerializer, TeacherSerializer, TrialOutcomeSerializer, TrialResultFormatSerializer, TrialSerializer, validated)
+from .serializers import (ApplicationSerializer, CohortSerializer, ContactSerializer, CourseCheckoutSerializer, CourseSerializer,
+    EmailCodeSerializer, LessonAttendanceSerializer, LessonSelectionSerializer, LoginSerializer, PasswordResetSerializer, PaymentLedgerSerializer, ProfileSerializer, RegisterSerializer, ReviewSerializer, TeacherSerializer, TrialOutcomeSerializer, TrialResultFormatSerializer, TrialSerializer, validated)
 
 
 class LoginThrottle(AnonRateThrottle): scope = 'login'
@@ -105,17 +105,11 @@ def csrf(request): return Response({'csrfToken': get_token(request)})
 
 @api_view(['POST'])
 def admin_switch_role(request):
-    if (not request.user.is_authenticated or request.user.is_blocked
-            or request.user.role.name != 'admin'):
-        raise PermissionDenied('Переключатель доступен только аккаунту администратора.')
+    if not request.user.can_switch_workspace:
+        raise PermissionDenied('Переключатель доступен только демо-администратору.')
     role_name = request.data.get('role')
-    if role_name not in {'admin', 'center', 'student'}:
+    if role_name not in ('admin', 'center', 'student'):
         raise ValidationError({'role': ['Некорректный режим кабинета.']})
-    center = Center.objects.filter(owner=request.user, name='Демо-центр администратора').first()
-    if role_name in {'center', 'student'} and not center:
-        raise PermissionDenied('Для демо-администратора ещё не подготовлен кабинет центра.')
-    if role_name in {'center', 'student'} and not request.session.get('admin_workspace_demo', False):
-        raise PermissionDenied('Этот режим доступен только в специально подготовленном демо-аккаунте администратора.')
     request.session['admin_workspace_role'] = role_name
     services.audit(request.user, 'admin_workspace_switched', role=role_name)
     return Response({'role': role_name})
@@ -126,19 +120,6 @@ def admin_switch_role(request):
 @permission_classes([AllowAny])
 def bootstrap(request):
     get_token(request)
-    if request.user.is_authenticated:
-        if request.user.role.name == 'admin':
-            active = request.session.get('admin_workspace_role', 'admin')
-            if active not in {'admin', 'center', 'student'}:
-                active = 'admin'
-            if active in {'center', 'student'} and not Center.objects.filter(owner=request.user, name='Демо-центр администратора').exists():
-                active = 'admin'
-            if active in {'center', 'student'} and not request.session.get('admin_workspace_demo', False):
-                active = 'admin'
-        else:
-            # Ordinary users always keep the role stored on their own account.
-            active = request.user.role.name
-        request.user._workspace_role = active
     return Response(selectors.bootstrap(request.user))
 
 
@@ -154,8 +135,7 @@ def auth_login(request):
     if user is None: raise PermissionDenied('Неверная почта или пароль, либо доступ к аккаунту заблокирован.')
     if not user.email_verified: raise PermissionDenied('Подтвердите электронную почту по коду из письма, отправленного при регистрации.')
     login(request, user)
-    request.session['admin_workspace_role'] = 'admin'
-    request.session['admin_workspace_demo'] = bool(Center.objects.filter(owner=user, name='Демо-центр администратора').exists())
+    request.session.pop('admin_workspace_role', None)
     services.audit(user, 'login')
     return Response({'user': selectors.profile(user)})
 
@@ -211,8 +191,6 @@ def auth_verify_email(request):
     record.delete()
     billing.create_customer_after_registration(user)
     login(request, user, backend='django.contrib.auth.backends.ModelBackend')
-    request.session['admin_workspace_role'] = 'admin'
-    request.session['admin_workspace_demo'] = bool(Center.objects.filter(owner=user, name='Демо-центр администратора').exists())
     return Response({'user': selectors.profile(user)}, status=201)
 
 
@@ -320,8 +298,6 @@ def auth_google_callback(request):
         logger.exception('Google sign-in failed unexpectedly')
         return HttpResponseRedirect('/?auth=google-error')
     login(request, user, backend='django.contrib.auth.backends.ModelBackend')
-    request.session['admin_workspace_role'] = 'admin'
-    request.session['admin_workspace_demo'] = bool(Center.objects.filter(owner=user, name='Демо-центр администратора').exists())
     services.audit(user, 'login', method='google')
     if created: billing.create_customer_after_registration(user)
     role = user.role.name
@@ -340,14 +316,13 @@ def me(request):
         u.city = City.objects.get(name=data['city']); u.school_name = data.get('school', u.school_name); u.save()
         active_role = getattr(u, '_workspace_role', u.role.name) if u.role.name == 'admin' else u.role.name
         if active_role == 'center':
-            center = services.own_center(u)
-            center.name = data['name']; center.phone = data['phone']; center.city = u.city
-            center.address = data.get('address', center.address); center.description = data.get('description', center.description)
-            center.training_description = data.get('training_description', center.training_description)
-            for field in ('website_url', 'instagram_url', 'tiktok_url', 'facebook_url'):
-                if field in data:
-                    setattr(center, field, data[field])
-            center.save()
+            fields = ('address', 'description', 'training_description', 'website_url',
+                      'instagram_url', 'tiktok_url', 'facebook_url')
+            details = {field: data[field] for field in fields if field in data}
+            details.update(name=u.full_name, phone=u.phone, city=u.city)
+            Center.objects.update_or_create(
+                owner=u, defaults=details, create_defaults={**details, 'mark': u.full_name[0]},
+            )
         services.audit(u, 'profile_updated')
     return Response(selectors.profile(u))
 
@@ -530,6 +505,15 @@ def cohort_save(request, course_id=None, pk=None):
     if data.get('discountUntil') == '': data['discountUntil'] = None
     c, cohort = services.save_course_and_cohort(request.user, validated(CohortSerializer, data), course_id=course_id, cohort_id=pk)
     return Response({'id': cohort.id}, status=200 if pk else 201)
+
+
+@api_view(['GET', 'POST'])
+def center_attendance(request, pk):
+    if request.method == 'GET':
+        selection = validated(LessonSelectionSerializer, request.query_params)
+        return Response(attendance.get_attendance(request.user, pk, selection))
+    details = validated(LessonAttendanceSerializer, request.data)
+    return Response(attendance.save_attendance(request.user, pk, details))
 
 
 @api_view(['POST'])
@@ -731,13 +715,21 @@ def dictionary(request):
 @throttle_classes([BillingThrottle])
 def application_payment(request, pk):
     services.require_role(request.user, 'student')
-    return Response({'url': billing.start_checkout(request.user, pk)}, status=201)
+    data = validated(CourseCheckoutSerializer, request.data)
+    return Response({'url': billing.start_checkout(request.user, pk, data.get('purpose'))}, status=201)
 
 
 @api_view(['POST'])
 def application_payment_status(request, pk):
     services.require_role(request.user, 'student')
     return Response(billing.refresh_application_payment_status(request.user, pk))
+
+
+@api_view(['GET'])
+def admin_payments(request):
+    services.require_role(request.user, 'admin')
+    filters = validated(PaymentLedgerSerializer, request.query_params)
+    return Response(selectors.payment_ledger(filters))
 
 
 @api_view(['GET'])

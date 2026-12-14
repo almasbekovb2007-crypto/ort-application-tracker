@@ -31,9 +31,11 @@ class FakeStripe:
     def __init__(self, livemode=False):
         self.livemode = livemode
         self.customers_by_id, self.customers_by_key = {}, {}
-        self.sessions, self.methods = {}, {}
+        self.sessions, self.sessions_by_key, self.methods = {}, {}, {}
         self.calls = []
         self.customer_errors = []
+        self.lost_checkout_responses = 0
+        self.checkout_retrieve_errors = []
         self.customers = SimpleNamespace(create=self._customer_create, retrieve=self._customer_retrieve)
         self.checkout = SimpleNamespace(sessions=SimpleNamespace(create=self._session_create, retrieve=self._session_retrieve))
         self.payment_methods = SimpleNamespace(retrieve=self._pm_retrieve, detach=self._pm_detach)
@@ -55,6 +57,12 @@ class FakeStripe:
 
     def _session_create(self, params=None, options=None):
         self.calls.append(('checkout.sessions.create', params, options))
+        key = options['idempotency_key']
+        if key in self.sessions_by_key:
+            previous = self.sessions_by_key[key]
+            if previous.params != params:
+                raise stripe.IdempotencyError('Parameters changed for the same idempotency key')
+            return previous
         sid = f'cs_test_fake{len(self.sessions) + 1}'
         session = SimpleNamespace(id=sid, url=f'https://checkout.stripe.com/c/pay/{sid}', status='open',
                                   customer=params['customer'], params=params, metadata=params.get('metadata'),
@@ -63,9 +71,15 @@ class FakeStripe:
             price = params['line_items'][0]['price_data']
             session.amount_total, session.currency = price['unit_amount'], price['currency']
         self.sessions[sid] = session
+        self.sessions_by_key[key] = session
+        if self.lost_checkout_responses:
+            self.lost_checkout_responses -= 1
+            raise stripe.APIConnectionError('Response lost after Checkout creation')
         return session
 
     def _session_retrieve(self, sid, params=None, options=None):
+        if self.checkout_retrieve_errors:
+            raise self.checkout_retrieve_errors.pop(0)
         return self.sessions[sid]
 
     def add_card(self, customer_id, pm_id='pm_fake1', last4='4242'):
@@ -218,6 +232,100 @@ class BillingTests(TestCase):
         self.pay(application=second)
         customers = {call[1]['customer'] for call in self.fake.calls if call[0] == 'checkout.sessions.create'}
         self.assertEqual(customers, {row.stripe_customer_id})
+
+    def test_course_checkout_reuses_saved_request_after_stripe_created_session_but_response_was_lost(self):
+        self.fake.lost_checkout_responses = 1
+        self.assertEqual(self.pay().status_code, 502)
+        payment = Payment.objects.get(application=self.application)
+        self.assertIsNone(payment.checkout_session_id)
+        self.assertTrue(payment.checkout_request)
+        owner = self.cohort.center.owner
+        cash = f'/api/v1/center/applications/{self.application.pk}/cash-payment/'
+        self.assertEqual(self.as_user(owner).post(cash, {'purpose': 'balance'}, format='json').status_code, 409)
+
+        course = self.cohort.course
+        course.title = 'Переименованный курс'
+        course.save(update_fields=['title'])
+        response = self.pay()
+        self.assertEqual(response.status_code, 201, response.content)
+        payment.refresh_from_db()
+        self.assertEqual(len(self.fake.sessions), 1)
+        self.assertEqual(Payment.objects.filter(application=self.application).count(), 1)
+        self.assertEqual(response.json()['url'], self.fake.sessions[payment.checkout_session_id].url)
+
+    def test_course_checkout_blocks_new_session_while_open_or_processing_and_reconciles_payment(self):
+        self.assertEqual(self.pay().status_code, 201)
+        payment = Payment.objects.get(application=self.application)
+        session = self.fake.sessions[payment.checkout_session_id]
+        payment.status, payment.failure_message = 'failed', 'insufficient_funds'
+        payment.save(update_fields=['status', 'failure_message'])
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.as_user(self.student).post(
+                f'/api/v1/applications/{self.application.pk}/cancel/', {}, format='json',
+            ).status_code, 409)
+        self.assertEqual(self.pay().json()['url'], session.url)
+        self.fake.checkout_retrieve_errors.append(stripe.APIConnectionError('lookup failed'))
+        self.assertEqual(self.pay().status_code, 502)
+        session.status = 'complete'
+        self.assertEqual(self.pay().status_code, 409)
+        session.payment_status, session.payment_intent = 'paid', 'pi_course_verified'
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.pay().status_code, 409)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, 'succeeded')
+        self.assertEqual(self.fake.count('checkout.sessions.create'), 1)
+        self.assertIn('/#/dashboard/student/applications', mail.outbox[-1].alternatives[0].content)
+
+    def test_expired_course_checkout_releases_cash_payment(self):
+        self.assertEqual(self.pay().status_code, 201)
+        payment = Payment.objects.get(application=self.application)
+        session = self.fake.sessions[payment.checkout_session_id]
+        event = dict(id=session.id, customer=session.customer, metadata=session.metadata, mode='payment',
+                     status='expired', payment_status='unpaid', amount_total=session.amount_total, currency=session.currency)
+        self.assertEqual(self.webhook('checkout.session.expired', event).status_code, 200)
+        cash = f'/api/v1/center/applications/{self.application.pk}/cash-payment/'
+        self.assertEqual(self.as_user(self.cohort.center.owner).post(
+            cash, {'purpose': 'balance'}, format='json',
+        ).status_code, 201)
+        payment.refresh_from_db()
+        self.assertEqual(payment.failure_message, 'checkout_expired')
+        self.assertEqual(Payment.objects.filter(application=self.application, status='succeeded').count(), 1)
+
+    def test_old_booking_button_cannot_start_a_balance_checkout(self):
+        self.application.booking_fee_snapshot = 500
+        self.application.save(update_fields=['booking_fee_snapshot'])
+        self.cohort.start_date = timezone.localdate()
+        self.cohort.save(update_fields=['start_date'])
+        self.assertEqual(self.pay(purpose='booking').status_code, 201)
+        payment = Payment.objects.get()
+        session = self.fake.sessions[payment.checkout_session_id]
+        session.status, session.payment_status, session.payment_intent = 'complete', 'paid', 'pi_booking_paid'
+        self.assertEqual(self.pay(purpose='booking').status_code, 409)
+        self.assertEqual(self.pay(purpose='booking').status_code, 409)
+        self.assertEqual(self.fake.count('checkout.sessions.create'), 1)
+        self.assertEqual(self.pay(purpose='balance').status_code, 201)
+        self.assertEqual(Payment.objects.filter(purpose='balance').count(), 1)
+
+    def test_payment_ledger_lists_both_payment_targets_only_for_admin(self):
+        self.assertEqual(self.pay().status_code, 201)
+        course_payment = Payment.objects.get()
+        trial = TrialTest.objects.create(center=self.cohort.center, title='Сынамык тест',
+            starts_at=timezone.now() + timedelta(days=3), capacity=5, address='Бишкек', price=200)
+        registration = trial.registrations.create(student=self.other, contact_name='Абитуриент', status='registered')
+        trial_payment = registration.payments.create(method='cash', purpose='trial', amount=200,
+            currency='KGS', status='succeeded', paid_at=timezone.now(), idempotency_key='ledger-trial')
+        url = '/api/v1/admin/payments/'
+        self.assertEqual(self.as_user(self.student).get(url).status_code, 403)
+        self.assertEqual(self.as_user(self.cohort.center.owner).get(url).status_code, 403)
+        administrator = self.make_user('ledger-admin@test.local', 'admin')
+        ledger = self.as_user(administrator).get(url).json()
+        self.assertEqual([entry['id'] for entry in ledger['payments']], [trial_payment.pk, course_payment.pk])
+        self.assertNotIn('checkout_session_id', str(ledger))
+        self.assertNotIn(course_payment.checkout_session_id, str(ledger))
+        filtered = self.as_user(administrator).get(url, {'purpose': 'trial', 'q': 'Сынамык'}).json()
+        self.assertEqual(filtered['total'], 1)
+        self.assertEqual(filtered['payments'][0]['payer'], self.other.full_name)
+        self.assertEqual(self.as_user(administrator).get(url, {'environment': 'test'}).json()['total'], 1)
 
     # 6
     def test_another_users_customer_or_application_cannot_be_used(self):

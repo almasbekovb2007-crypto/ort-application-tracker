@@ -18,15 +18,9 @@ class AdminWorkspaceMiddleware:
         user = getattr(request, 'user', None)
         if user is not None and user.is_authenticated and not user.is_blocked:
             active = user.role.name
-            if user.role.name == 'admin':
-                active = request.session.get('admin_workspace_role', 'admin')
-                if active not in {'admin', 'center', 'student'}:
-                    active = 'admin'
-                demo_enabled = request.session.get('admin_workspace_demo', False)
-                center = getattr(user, 'owned_center', None)
-                if active in {'center', 'student'} and (
-                    not demo_enabled or center is None or center.name != 'Демо-центр администратора'
-                ):
-                    active = 'admin'
+            if active == 'admin':
+                selected = request.session.get('admin_workspace_role')
+                if selected in ('center', 'student') and user.can_switch_workspace:
+                    active = selected
             user._workspace_role = active
         return self.get_response(request)

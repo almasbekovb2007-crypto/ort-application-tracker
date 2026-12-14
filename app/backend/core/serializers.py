@@ -2,7 +2,7 @@ from urllib.parse import urlsplit
 from django.contrib.auth import password_validation
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
-from .models import Category, City, Language, TRIAL_RESULT_FORMATS, User
+from .models import Category, City, Language, LessonAttendance, Payment, STRIPE_ENVIRONMENTS, TRIAL_RESULT_FORMATS, User
 
 
 class ContactSerializer(serializers.Serializer):
@@ -87,6 +87,41 @@ class ProfileSerializer(ContactSerializer):
 class ApplicationSerializer(ContactSerializer):
     cohort_id = serializers.IntegerField(min_value=1)
     comment = serializers.CharField(max_length=1000, allow_blank=True, required=False, default='')
+
+
+class LessonSelectionSerializer(serializers.Serializer):
+    date = serializers.DateField(required=False)
+    start_time = serializers.TimeField(required=False, input_formats=['%H:%M'])
+
+
+class LessonMarkSerializer(serializers.Serializer):
+    application_id = serializers.IntegerField(min_value=1)
+    status = serializers.ChoiceField(choices=[('unmarked', 'Без отметки'), *LessonAttendance.STATUSES])
+
+
+class LessonAttendanceSerializer(LessonSelectionSerializer):
+    date = serializers.DateField()
+    start_time = serializers.TimeField(input_formats=['%H:%M'])
+    duration_minutes = serializers.IntegerField(min_value=1, max_value=1440, required=False)
+    marks = LessonMarkSerializer(many=True)
+
+    def validate_marks(self, value):
+        if len({mark['application_id'] for mark in value}) != len(value):
+            raise serializers.ValidationError('Укажите одну отметку для каждого ученика.')
+        return value
+
+
+class CourseCheckoutSerializer(serializers.Serializer):
+    purpose = serializers.ChoiceField(choices=('booking', 'balance'), required=False)
+
+
+class PaymentLedgerSerializer(serializers.Serializer):
+    q = serializers.CharField(max_length=150, allow_blank=True, required=False)
+    status = serializers.ChoiceField(choices=Payment.STATUS, allow_blank=True, required=False)
+    method = serializers.ChoiceField(choices=Payment.METHOD, allow_blank=True, required=False)
+    purpose = serializers.ChoiceField(choices=Payment.PURPOSE, allow_blank=True, required=False)
+    environment = serializers.ChoiceField(choices=STRIPE_ENVIRONMENTS, allow_blank=True, required=False)
+    page = serializers.IntegerField(min_value=1, required=False, default=1)
 
 
 class CourseSerializer(serializers.Serializer):

@@ -1,12 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Barrier
+from unittest import mock
 from django.db import close_old_connections, connections
 from django.test import TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
-from core.models import Application, Category, Center, City, Cohort, Course, Language, Role, Teacher, User
-from core.services import decide_application
+from core import billing
+from core.models import Application, Category, Center, City, Cohort, Course, Language, Payment, Role, Teacher, User
+from core.services import decide_application, record_cash_payment
 from core.errors import Conflict
+from core.tests.test_billing import FakeStripe, TEST_KEYS
 
 
 class LastSeatConcurrencyTests(TransactionTestCase):
@@ -35,3 +38,55 @@ class LastSeatConcurrencyTests(TransactionTestCase):
         with ThreadPoolExecutor(max_workers=2) as pool: results=list(pool.map(accept,[a.id for a in apps]))
         self.assertCountEqual(results,['accepted','full']);self.assertEqual(Application.objects.filter(status='accepted').count(),1)
         cohort.refresh_from_db();self.assertEqual(cohort.status,'closed')
+
+
+class CoursePaymentConcurrencyTests(TransactionTestCase):
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_parallel_checkout_requests_and_cash_compete_for_one_course_payment(self):
+        student_role = Role.objects.create(name='student')
+        center_role = Role.objects.create(name='center')
+        city = City.objects.create(name='Бишкек')
+        owner = User.objects.create_user('owner@test.local', full_name='Центр', role=center_role)
+        center = Center.objects.create(owner=owner, city=city, name='Центр', verification_status='approved')
+        teacher = Teacher.objects.create(center=center, full_name='Учитель')
+        course = Course.objects.create(center=center, category=Category.objects.create(name='Математика'),
+                                       title='Курс', moderation_status='approved')
+        cohort = Cohort.objects.create(course=course, center=center, teacher=teacher, name='Поток',
+            start_date=timezone.localdate(), end_date=timezone.localdate() + timedelta(days=7), price=1000,
+            capacity=2, learning_format='online', language=Language.objects.create(name='Русский'))
+        applications = []
+        for index in range(2):
+            student = User.objects.create_user(f'student{index}@test.local', full_name='Абитуриент', role=student_role)
+            applications.append(Application.objects.create(student=student, cohort=cohort, status='accepted', price_snapshot=1000))
+        fake = FakeStripe()
+
+        def race(application, methods):
+            barrier = Barrier(len(methods))
+
+            def pay(method):
+                close_old_connections()
+                try:
+                    barrier.wait(timeout=10)
+                    if method == 'online':
+                        return billing.start_checkout(User.objects.get(pk=application.student_id), application.pk)
+                    record_cash_payment(User.objects.get(pk=owner.pk), application.pk, 'balance')
+                    return 'cash'
+                except Conflict:
+                    return 'blocked'
+                finally:
+                    connections.close_all()
+
+            with ThreadPoolExecutor(max_workers=len(methods)) as pool:
+                return list(pool.map(pay, methods))
+
+        with self.settings(**TEST_KEYS), mock.patch.object(billing, 'get_client', return_value=fake):
+            first = race(applications[0], ('online', 'online'))
+            self.assertEqual(first[0], first[1])
+            self.assertTrue(first[0].startswith('https://checkout.stripe.com/'))
+            self.assertEqual(Payment.objects.filter(application=applications[0]).count(), 1)
+            self.assertEqual(fake.count('checkout.sessions.create'), 1)
+
+            second = race(applications[1], ('online', 'cash'))
+            self.assertEqual(second.count('blocked'), 1)
+            payment = Payment.objects.get(application=applications[1])
+            self.assertIn(payment.method, ('online', 'cash'))

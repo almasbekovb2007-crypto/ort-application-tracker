@@ -1,9 +1,10 @@
+from django.core.paginator import Paginator
 from django.db.models import Avg, Count, Q, Sum
 from django.utils import timezone
 from .billing import payment_summary, payments_enabled
 from .google_auth import enabled as google_enabled
 from .models import (Application, AuditLog, Category, Center, CenterFavorite, City, Cohort, Course, CourseFavorite,
-    CenterPhoto, Language, Notification, Payment, Review, StudentAvatar, Teacher, TrialRegistration, TrialTest, User)
+    CenterPhoto, Language, LessonAttendance, Notification, Payment, Review, StudentAvatar, Teacher, TrialRegistration, TrialTest, User)
 
 
 def profile(user):
@@ -23,12 +24,46 @@ def trial_result(registration):
         } if published else None}
 
 
+def payment_ledger(filters):
+    payments = Payment.objects.select_related(
+        'application__cohort__course__center', 'application__student',
+        'trial_registration__trial_test__center', 'trial_registration__student', 'user', 'recorded_by',
+    )
+    payments = payments.filter(**{
+        field: filters[field] for field in ('status', 'method', 'purpose', 'environment') if filters.get(field)
+    })
+    query = filters.get('q')
+    if query:
+        match = (Q(user__full_name__icontains=query) | Q(application__cohort__course__title__icontains=query)
+                 | Q(trial_registration__trial_test__title__icontains=query)
+                 | Q(application__cohort__course__center__name__icontains=query)
+                 | Q(trial_registration__trial_test__center__name__icontains=query))
+        if query.isascii() and query.isdecimal() and len(query) <= 18:
+            match |= Q(pk=int(query))
+        payments = payments.filter(match)
+    page = Paginator(payments.order_by('-created_at', '-pk'), 20).get_page(filters['page'])
+    entries = []
+    for payment in page:
+        item = (payment.application.cohort.course if payment.application_id
+                else payment.trial_registration.trial_test)
+        payer = payment.user or (payment.application.student if payment.application_id else payment.trial_registration.student)
+        entries.append({
+            'id': payment.pk, 'title': item.title, 'center': item.center.name, 'payer': payer.full_name,
+            'amount': str(payment.amount), 'currency': payment.currency, 'purpose': payment.purpose,
+            'method': payment.method, 'environment': payment.environment, 'status': payment.status,
+            'recordedBy': payment.recorded_by.full_name if payment.recorded_by_id else '',
+            'createdAt': payment.created_at.isoformat(), 'paidAt': payment.paid_at.isoformat() if payment.paid_at else None,
+        })
+    return {'payments': entries, 'total': page.paginator.count, 'page': page.number, 'pages': page.paginator.num_pages}
+
+
 def bootstrap(user):
     authenticated = user.is_authenticated and not user.is_blocked
     account_role = user.role.name if authenticated else None
     workspace_role = getattr(user, '_workspace_role', account_role)
     role = workspace_role if authenticated else None
-    own_center = Center.objects.filter(owner=user).first() if role == 'center' else None
+    owned_center = getattr(user, 'owned_center', None) if account_role in {'admin', 'center'} else None
+    own_center = owned_center if role == 'center' else None
     avatar = StudentAvatar.objects.filter(user=user).values_list('updated_at', flat=True).first() if role == 'student' else None
     public = Q(moderation_status='approved', center__verification_status='approved')
     courses = Course.objects.filter(public)
@@ -81,6 +116,7 @@ def bootstrap(user):
             'bookingAmount': str(summary['booking_amount']), 'bookingPaid': summary['booking_paid'],
             'paidAmount': str(summary['paid']), 'bookingDue': str(summary['booking_due']),
             'balanceDue': str(summary['balance_due']), 'canPayBalance': summary['can_pay_balance'],
+            'onlineCheckoutActive': summary['online_checkout_active'],
             'payment': summary['status'], 'paymentHistory': summary['history'], 'created': a.created_at.isoformat()})
     reviews = Review.objects.filter(moderation_status='approved', application__cohort__course_id__in=ids)
     if role == 'admin': reviews = Review.objects.all()
@@ -102,10 +138,14 @@ def bootstrap(user):
             for row in attendance
         }
     spending = {}
+    course_attendance = {}
     if role == 'student':
         spending = Payment.objects.filter(user=user, status='succeeded').aggregate(
             courses=Sum('amount', filter=Q(application__isnull=False), default=0),
             tests=Sum('amount', filter=Q(trial_registration__isnull=False), default=0),
+        )
+        course_attendance = LessonAttendance.objects.filter(application__student=user, status='attended').aggregate(
+            lessons=Count('pk'), minutes=Sum('lesson__duration_minutes', default=0),
         )
     users = User.objects.all() if role == 'admin' else User.objects.filter(pk=user.pk) if authenticated else User.objects.none()
     logs = AuditLog.objects.select_related('user__role').order_by('-created_at')[:150] if role == 'admin' else []
@@ -121,9 +161,9 @@ def bootstrap(user):
             'id': photo['id'], 'caption': photo['caption'], 'kind': photo['kind'],
         })
     return {'serverTime': timezone.now().isoformat(),
-        'session': {'role': role, 'userId': user.id, 'centerId': Center.objects.filter(owner=user).values_list('id', flat=True).first(),
+        'session': {'role': role, 'userId': user.id, 'centerId': owned_center.pk if owned_center else None,
         'avatarVersion': str(int(avatar.timestamp() * 1000000)) if avatar else None,
-        'canSwitchRole': account_role == 'admin' and Center.objects.filter(owner=user, name='Демо-центр администратора').exists()} if authenticated else None,
+        'canSwitchRole': user.can_switch_workspace} if authenticated else None,
         'data': {
             'centers': [{'id': c.id, 'name': c.name, 'city': c.city.name, 'address': c.address, 'phone': c.phone,
                 'description': c.description, 'trainingDescription': c.training_description, 'photos': center_photos.get(c.id, []),
@@ -145,6 +185,7 @@ def bootstrap(user):
                 'price': float(r.trial_test.price), 'paymentPending': r.payments.filter(status='pending').exists(),
                 'paymentFailed': r.payments.filter(status='failed').exists()} for r in registrations.select_related('trial_test').prefetch_related('payments')],
             'studySpending': {key: str(amount) for key, amount in spending.items()},
+            'courseAttendance': course_attendance,
             'centerTrialAttendance': center_trial_attendance,
             'reviews': [{'id': r.id, 'applicationId': r.application_id, 'courseId': r.application.cohort.course_id,
                 'name': r.application.student.full_name, 'rating': r.rating, 'text': r.review_text, 'status': r.moderation_status,

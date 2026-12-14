@@ -1,14 +1,14 @@
-from datetime import timedelta
+from datetime import time, timedelta
 from decimal import Decimal
 from io import BytesIO
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.core import mail
 from django.utils import timezone
 from openpyxl import load_workbook
 from rest_framework.test import APIClient
-from core.models import (Application, AuditLog, Category, Center, City, Cohort, Course,
-    Language, Notification, Payment, Review, Role, Schedule, Teacher, TrialRegistration, TrialTest, User)
+from core.models import (Application, AuditLog, Category, Center, City, Cohort, Course, CourseLesson,
+    Language, LessonAttendance, Notification, Payment, Review, Role, Schedule, Teacher, TrialRegistration, TrialTest, User)
 from core import services
 
 
@@ -92,28 +92,76 @@ class AppTests(TestCase):
         self.assertEqual(self.client.post('/api/v1/auth/logout/',{},format='json').status_code,200)
         self.assertEqual(self.client.get('/api/v1/me/').status_code,403)
 
-    def test_admin_demo_switch_is_session_scoped_and_not_available_to_regular_users(self):
-        self.center.owner = self.admin
-        self.center.name = 'Демо-центр администратора'
-        self.center.save(update_fields=['owner', 'name'])
-        client = self.as_user(self.admin)
-        session = client.session
-        session['admin_workspace_demo'] = True
-        session.save()
+    @override_settings(ADMIN_EMAIL='admin@test.local')
+    def test_admin_demo_switch_is_session_scoped_and_independent_of_center_name(self):
+        demo_center = Center.objects.create(owner=self.admin, city=self.city,
+            name='Центр с изменённым названием', verification_status='approved')
+        client = self.client
+        self.assertEqual(client.post('/api/v1/auth/login/', {
+            'email': self.admin.email, 'password': PASSWORD,
+        }, format='json').status_code, 200)
+        self.assertTrue(client.get('/api/v1/bootstrap/').json()['session']['canSwitchRole'])
+        separate_session = APIClient()
+        separate_session.force_login(self.admin)
+
         changed = client.post('/api/v1/admin/switch-role/', {'role': 'center'}, format='json')
         self.assertEqual(changed.status_code, 200)
         self.assertEqual(client.get('/api/v1/bootstrap/').json()['session']['role'], 'center')
+        self.assertEqual(separate_session.get('/api/v1/bootstrap/').json()['session']['role'], 'admin')
         created = client.post('/api/v1/center/teachers/', {
             'full_name': 'Демо-преподаватель', 'experience_years': 2,
             'subjects': ['Математика'], 'description': 'Подготовка к ОРТ.',
         }, format='json')
         self.assertEqual(created.status_code, 201, created.content)
+        self.assertTrue(Teacher.objects.filter(center=demo_center, full_name='Демо-преподаватель').exists())
+        self.assertEqual(client.patch('/api/v1/me/', {
+            'name': 'Переименовано из кабинета', 'city': self.city.name, 'phone': '+996555123456',
+        }, format='json').status_code, 200)
         self.assertTrue(client.get('/api/v1/bootstrap/').json()['session']['canSwitchRole'])
-        client.post('/api/v1/admin/switch-role/', {'role': 'student'}, format='json')
+        self.assertEqual(client.post('/api/v1/admin/switch-role/', {'role': 'student'}, format='json').status_code, 200)
         self.assertEqual(client.get('/api/v1/bootstrap/').json()['session']['role'], 'student')
-        regular = self.as_user(self.student)
-        self.assertEqual(regular.post('/api/v1/admin/switch-role/', {'role': 'center'}, format='json').status_code, 403)
-        self.assertFalse(regular.get('/api/v1/bootstrap/').json()['session'].get('canSwitchRole', False))
+        self.assertEqual(client.get('/api/v1/me/').json()['id'], self.admin.pk)
+        self.assertEqual(client.post('/api/v1/admin/categories/', {
+            'name': 'Недоступная категория',
+        }, format='json').status_code, 403)
+        self.assertEqual(client.post('/api/v1/admin/switch-role/', {'role': 'admin'}, format='json').status_code, 200)
+        self.assertEqual(client.get('/api/v1/bootstrap/').json()['session']['role'], 'admin')
+
+    @override_settings(ADMIN_EMAIL='admin@test.local')
+    def test_switcher_rejects_regular_users_and_other_admins(self):
+        other_admin = self.make_user('other-admin@test.local', 'admin')
+        Center.objects.create(owner=other_admin, city=self.city, name='Демо-центр администратора')
+        for user in (self.student, self.owner, other_admin):
+            with self.subTest(role=user.role.name):
+                client = APIClient()
+                client.force_login(user)
+                session = client.session
+                session['admin_workspace_role'] = 'student'
+                session.save()
+                workspace = client.get('/api/v1/bootstrap/').json()['session']
+                self.assertEqual(workspace['role'], user.role.name)
+                self.assertFalse(workspace['canSwitchRole'])
+                self.assertEqual(client.post('/api/v1/admin/switch-role/', {
+                    'role': 'center',
+                }, format='json').status_code, 403)
+
+    def test_center_without_profile_can_complete_it_from_own_account(self):
+        owner = self.make_user('older-center@test.local', 'center')
+        client = self.as_user(owner)
+        initial = client.get('/api/v1/bootstrap/').json()['session']
+        self.assertEqual(initial['role'], 'center')
+        self.assertIsNone(initial['centerId'])
+        details = {'name': 'Профиль центра', 'city': self.city.name, 'phone': '+996555123456',
+                   'address': 'Адрес центра', 'description': 'Подготовка к ОРТ'}
+        response = client.patch('/api/v1/me/', details, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+        center = Center.objects.get(owner=owner)
+        self.assertEqual((center.name, center.address, center.verification_status),
+                         (details['name'], details['address'], 'pending'))
+        workspace = client.get('/api/v1/bootstrap/').json()
+        self.assertEqual(workspace['session']['centerId'], center.pk)
+        self.assertIn(center.pk, [item['id'] for item in workspace['data']['centers']])
+        self.assertNotIn(center.pk, [item['id'] for item in APIClient().get('/api/v1/bootstrap/').json()['data']['centers']])
 
     def test_regular_student_and_center_keep_their_account_role_in_bootstrap(self):
         student_payload = self.as_user(self.student).get('/api/v1/bootstrap/').json()
@@ -153,6 +201,77 @@ class AppTests(TestCase):
     def test_pending_does_not_consume_capacity(self):
         self.submit();self.submit(self.other)
         self.assertEqual(services.accepted_count(self.cohort),0)
+
+    def test_course_attendance_counts_only_confirmed_minutes_and_supports_corrections(self):
+        first_id = self.submit().json()['id']
+        second_id = self.submit(self.other).json()['id']
+        self.accept(first_id)
+        self.accept(second_id)
+        day = timezone.localdate() - timedelta(days=2)
+        self.cohort.start_date = day
+        self.cohort.save(update_fields=['start_date'])
+        Schedule.objects.create(cohort=self.cohort, day_of_week=day.isoweekday(),
+                                start_time=time(9), end_time=time(10, 30))
+        route = f'/api/v1/center/cohorts/{self.cohort.pk}/attendance/'
+        center = self.as_user(self.owner)
+        view = center.get(route, {'date': day.isoformat(), 'start_time': '09:00'}).json()
+        self.assertEqual(view['durationMinutes'], 90)
+        self.assertEqual({s['status'] for s in view['students']}, {'unmarked'})
+
+        marks = [{'application_id': first_id, 'status': 'attended'},
+                 {'application_id': second_id, 'status': 'missed'}]
+        lesson = {'date': day.isoformat(), 'start_time': '09:00', 'duration_minutes': 90, 'marks': marks}
+        for _ in range(2):
+            self.assertEqual(center.post(route, lesson, format='json').status_code, 200)
+        self.assertEqual(CourseLesson.objects.count(), 1)
+        self.assertEqual(LessonAttendance.objects.count(), 2)
+
+        later = {**lesson, 'start_time': '14:00', 'duration_minutes': 45, 'marks': marks[:1]}
+        self.assertEqual(center.post(route, later, format='json').status_code, 200)
+        self.assertEqual(self.as_user(self.student).get('/api/v1/bootstrap/').json()['data']['courseAttendance'],
+                         {'minutes': 135, 'lessons': 2})
+        self.assertEqual(self.as_user(self.other).get('/api/v1/bootstrap/').json()['data']['courseAttendance'],
+                         {'minutes': 0, 'lessons': 0})
+
+        corrected = {**lesson, 'marks': [{'application_id': first_id, 'status': 'unmarked'}]}
+        updated = self.as_user(self.owner).post(route, corrected, format='json').json()
+        self.assertEqual({s['id']: s['status'] for s in updated['students']},
+                         {first_id: 'unmarked', second_id: 'missed'})
+        self.assertEqual(self.as_user(self.student).get('/api/v1/bootstrap/').json()['data']['courseAttendance'],
+                         {'minutes': 45, 'lessons': 1})
+
+        Application.objects.filter(pk=first_id).update(status='cancelled')
+        self.assertEqual(self.as_user(self.student).get('/api/v1/bootstrap/').json()['data']['courseAttendance'],
+                         {'minutes': 45, 'lessons': 1})
+
+    def test_course_attendance_checks_ownership_enrollment_and_lesson_dates(self):
+        accepted_id = self.submit().json()['id']
+        pending_id = self.submit(self.other).json()['id']
+        self.accept(accepted_id)
+        day = timezone.localdate() - timedelta(days=2)
+        self.cohort.start_date = day
+        self.cohort.save(update_fields=['start_date'])
+        route = f'/api/v1/center/cohorts/{self.cohort.pk}/attendance/'
+        mark = {'application_id': accepted_id, 'status': 'attended'}
+        details = {'date': day.isoformat(), 'start_time': '09:00', 'duration_minutes': 60, 'marks': [mark]}
+        self.assertEqual(self.as_user(self.student).post(route, details, format='json').status_code, 403)
+        self.assertEqual(self.as_user(self.owner2).get(route).status_code, 404)
+        self.assertEqual(self.as_user(self.owner2).post(route, details, format='json').status_code, 404)
+
+        center = self.as_user(self.owner)
+        for invalid in (
+            {'date': (day - timedelta(days=1)).isoformat()},
+            {'date': (timezone.localdate() + timedelta(days=1)).isoformat()},
+            {'duration_minutes': 0},
+            {'marks': [mark, mark]},
+            {'marks': [mark, {'application_id': pending_id, 'status': 'attended'}]},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(center.post(route, {**details, **invalid}, format='json').status_code, 400)
+        self.assertFalse(CourseLesson.objects.exists())
+
+        view = center.get(route, {'date': day.isoformat()}).json()
+        self.assertEqual([student['id'] for student in view['students']], [accepted_id])
 
     def test_owner_can_accept_and_cannot_overbook(self):
         self.cohort.capacity=1;self.cohort.save()

@@ -7,10 +7,10 @@
   <meta name="description" content="Найди свой курс подготовки к ОРТ. Сравни программы, выбери удобный поток и сделай первый шаг к поступлению.">
   <title>Багыт — твой путь к ОРТ</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=trial-excel20261214">
-  <script src="preferences.js?v=trial-excel20261214" defer></script>
+  <link rel="stylesheet" href="styles.css?v=responsive20261215b">
+  <script src="preferences.js?v=payments20261215" defer></script>
   <script src="domain.js" defer></script>
-  <script src="app.js?v=trial-excel20261214" defer></script>
+  <script src="app.js?v=responsive20261215" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Перейти к содержимому</a>
@@ -28,6 +28,7 @@
       <a href="#/" class="brand" aria-label="Багыт — на главную"><span class="brand-mark" aria-hidden="true">↗</span><span>Багыт<span class="brand-dot">.</span></span></a>
       <button class="menu-toggle icon-btn" aria-label="Открыть меню" aria-expanded="false" aria-controls="navigation" data-action="menu"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
       <nav id="navigation" aria-label="Основная навигация">
+        <div class="workspace-mobile-menu" hidden></div>
         <a href="#/catalog" data-nav="catalog">Курсы</a>
         <a href="#/centers" data-nav="centers">Учебные центры</a>
         <a href="#/trials" data-nav="trials">Пробные тесты <span class="tiny-dot"></span></a>
@@ -37,7 +38,7 @@
           <button type="button" data-action="logout">Выйти</button>
         </div>
       </nav>
-      <div class="header-actions"><button class="icon-btn notification-link" data-action="notifications" aria-label="Уведомления"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2.2 2.2 0 0 0 4 0"/></svg><span id="notification-count"></span></button><button class="icon-btn favorites-link" data-action="favorites" aria-label="Избранное"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 20s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.4 4.3 4.3 0 0 1 19.5 10c0 5.4-7.5 10-7.5 10z"/></svg></button><button type="button" class="icon-btn student-profile-link" data-action="account" aria-label="Профиль" title="Профиль" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="8.5" r="3.8"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/></svg></button><button type="button" class="icon-btn center-workspace-link" data-action="account" aria-label="Кабинет центра" title="Кабинет центра" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 9.5 12 4l9 5.5M5 11v8m4-8v8m6-8v8m4-8v8M3 20h18"/></svg></button><button class="btn btn-dark btn-small" id="account-button" data-action="account">Войти <span aria-hidden="true">↗</span></button></div>
+      <div class="header-actions"><button class="icon-btn notification-link" data-action="notifications" aria-label="Уведомления"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2.2 2.2 0 0 0 4 0"/></svg><span id="notification-count"></span></button><button class="icon-btn favorites-link" data-action="favorites" aria-label="Избранное"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 20s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.4 4.3 4.3 0 0 1 19.5 10c0 5.4-7.5 10-7.5 10z"/></svg></button><button type="button" class="icon-btn account-profile-link" data-action="account" aria-label="Профиль" title="Профиль" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="8.5" r="3.8"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/></svg></button><button type="button" class="icon-btn center-workspace-link" data-action="account" aria-label="Кабинет центра" title="Кабинет центра" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 9.5 12 4l9 5.5M5 11v8m4-8v8m6-8v8m4-8v8M3 20h18"/></svg></button><button class="btn btn-dark btn-small" id="account-button" data-action="account">Войти <span aria-hidden="true">↗</span></button></div>
     </div>
   </header>
   <main id="main" tabindex="-1"></main>

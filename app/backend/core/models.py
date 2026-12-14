@@ -1,4 +1,5 @@
 from datetime import timedelta
+from django.conf import settings
 from django.contrib.auth.base_user import AbstractBaseUser, BaseUserManager
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
@@ -70,6 +71,11 @@ class User(AbstractBaseUser):
 
     @property
     def is_active(self): return not self.is_blocked
+
+    @property
+    def can_switch_workspace(self):
+        return (not self.is_blocked and self.role.name == 'admin'
+                and self.email.lower() == settings.ADMIN_EMAIL and hasattr(self, 'owned_center'))
 
     class Meta:
         db_table = 'users'
@@ -243,6 +249,32 @@ class Application(models.Model):
         indexes = [models.Index(fields=['cohort', 'status']), models.Index(fields=['student', 'created_at'])]
 
 
+class CourseLesson(models.Model):
+    cohort = models.ForeignKey(Cohort, on_delete=models.PROTECT, related_name='lessons')
+    date = models.DateField()
+    start_time = models.TimeField()
+    duration_minutes = models.PositiveSmallIntegerField(validators=[MinValueValidator(1), MaxValueValidator(1440)])
+
+    class Meta:
+        ordering = ['-date', '-start_time']
+        constraints = [
+            models.UniqueConstraint(fields=['cohort', 'date', 'start_time'], name='course_lesson_unique_start'),
+            models.CheckConstraint(condition=Q(duration_minutes__range=(1, 1440)), name='course_lesson_valid_duration'),
+        ]
+
+
+class LessonAttendance(models.Model):
+    STATUSES = [('attended', 'Присутствовал'), ('missed', 'Пропустил')]
+    lesson = models.ForeignKey(CourseLesson, on_delete=models.CASCADE, related_name='attendance')
+    application = models.ForeignKey(Application, on_delete=models.PROTECT, related_name='lesson_attendance')
+    status = models.CharField(max_length=8, choices=STATUSES)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['lesson', 'application'], name='unique_lesson_attendance'),
+        ]
+
+
 STRIPE_ENVIRONMENTS = [('test', 'Test mode'), ('live', 'Live mode')]
 
 
@@ -329,6 +361,7 @@ class Payment(models.Model):
     status = models.CharField(max_length=20, choices=STATUS, default='pending')
     idempotency_key = models.CharField(max_length=100, unique=True)
     attempt = models.PositiveIntegerField(default=0)
+    checkout_request = models.JSONField(default=dict, blank=True)
     checkout_session_id = models.CharField(max_length=255, null=True, unique=True)
     provider_transaction_id = models.CharField(max_length=150, null=True, unique=True)
     failure_message = models.CharField(max_length=255, blank=True)

@@ -1,5 +1,6 @@
 import os
 
+from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.db import transaction
 
@@ -35,8 +36,8 @@ class Command(BaseCommand):
         for name in CATEGORIES:
             Category.objects.get_or_create(name=name)
 
-        admin_email = os.getenv('ADMIN_EMAIL', 'admin@bagyt.local')
-        admin = User.objects.filter(email=admin_email).first()
+        admin_email = settings.ADMIN_EMAIL
+        admin = User.objects.filter(email__iexact=admin_email).first()
         if not admin:
             password = os.environ.get('ADMIN_PASSWORD')
             if not password:
