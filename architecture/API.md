@@ -1,187 +1,100 @@
-# Контракт API Багыт
+# HTTP API Багыта
 
-Предлагаемый контракт будущего Django backend. Все пути начинаются с `/api/v1/`; эти endpoints пока не реализованы. Текущий frontend использует hash-навигацию, поэтому адреса страниц не пересекаются с API. Имена `/api/...` из прежнего документа интеграции уточняются версионированным префиксом.
+Все маршруты ниже имеют префикс `/api/v1/`. Актуальная таблица маршрутов находится в [config/urls.py](../app/backend/config/urls.py), форматы входных данных — в [core/serializers.py](../app/backend/core/serializers.py). Интерфейс и API работают на одном хосте.
 
-## Общие правила
+Перед первым изменяющим запросом браузер вызывает `GET /api/v1/auth/csrf/`. Следующий запрос передаёт cookie сессии и заголовок `X-CSRFToken` со значением cookie `csrftoken`. Начало OAuth, вход и регистрация также проверяют CSRF. Для Stripe webhook сервер проверяет `Stripe-Signature`.
 
-- JSON UTF-8, datetime — ISO 8601 с часовым поясом; хранение времени в UTC, пользовательское отображение `Asia/Bishkek`.
-- Денежные значения — строки с двумя десятичными знаками, например `"18000.00"`, валюта `KGS`.
-- Сессия Django в cookie; изменяющие запросы включают `X-CSRFToken`. Сначала `GET auth/csrf/`, затем вход/регистрация с CSRF.
-- Отсутствующая или недопустимая сессия в выбранной конфигурации SessionAuthentication даёт 403; клиент различает `authentication_required`, `csrf_failed` и `permission_denied` по коду ошибки. Не предполагать, что стандартный DRF автоматически вернёт 401 для session-схемы.
-- Роль для обычных закрытых операций берётся из `request.user`. Публичная регистрация допускает только student/center. Дополнительные права администратора выдаются вне публичного API.
-- Списки: `count`, `next`, `previous`, `results`; `page_size` по умолчанию 20, предел 100.
-- Идентификаторы — целые числа текущей БД. UUID используется для новых технических event/request/idempotency ID без перевода всех существующих PK в UUID.
-- Секреты, password hash, служебные provider payload и данные других пользователей в JSON не возвращаются.
+## Авторизация, каталог и профиль
 
-## Матрица маршрутов
+| Метод | Маршрут | Назначение |
+| --- | --- | --- |
+| GET | `health/` | Проверка соединения с PostgreSQL и доступности настроек Stripe |
+| GET | `bootstrap/` | Каталог для гостя. Для сессии добавляет доступные роли данные и текущий режим. |
+| GET | `dictionary/` | Справочники городов, направлений и языков |
+| GET | `auth/csrf/` | Устанавливает CSRF-cookie и возвращает токен |
+| POST | `auth/register/` | Начинает регистрацию абитуриента или центра и отправляет код |
+| POST | `auth/verify-email/` | Проверяет код и пароль, создаёт аккаунт и сессию |
+| POST | `auth/login/` | Создаёт сессию после проверки почты и пароля |
+| POST | `auth/logout/` | Завершает текущую сессию |
+| POST | `auth/password-reset/request/` | Запрашивает код восстановления |
+| POST | `auth/password-reset/verify-code/` | Проверяет код восстановления |
+| POST | `auth/password-reset/` | Устанавливает новый пароль по коду |
+| POST | `auth/password/` | Меняет пароль текущего пользователя |
+| POST | `auth/google/start/` | Принимает `intent` и `role`, возвращает ссылку авторизации |
+| GET | `auth/google/callback/` | Завершает вход и перенаправляет в интерфейс |
+| GET, PATCH | `me/` | Возвращает профиль или сохраняет изменения |
+| GET, POST, DELETE | `me/avatar/` | Читает, сохраняет или удаляет аватар абитуриента |
+| POST | `center/photos/` | Загружает изображение в галерею центра |
+| GET | `center-photos/{id}/` | Читает фотографию доступного центра |
+| DELETE | `center/photos/{id}/` | Удаляет фотографию своего центра |
+| POST | `favorites/` | Меняет состояние избранного для курса или центра |
+| POST | `notifications/{id}/read/` | Отмечает своё уведомление прочитанным |
+| POST | `notifications/read-all/` | Отмечает все свои уведомления прочитанными |
 
-Обозначения: публичный — без входа, А — абитуриент, Ц — представитель собственного центра, М — администратор. GET-списки кабинетов всегда ограничены владельцем на сервере.
+Поиск и фильтрация каталога используют данные `bootstrap/` в браузере. Реестр платежей загружается отдельно и фильтруется на сервере.
 
-| Метод | Путь после `/api/v1/` | Доступ | Назначение |
-|---|---|---|---|
-| GET | `auth/csrf/` | Публичный | Выдать CSRF-cookie/token |
-| POST | `auth/register/` | Публичный + CSRF | Создать пользователя student или center; для центра профиль pending |
-| POST | `auth/login/` | Публичный + CSRF | Проверить пароль, открыть сессию |
-| POST | `auth/logout/` | Вошедший + CSRF | Завершить сессию |
-| GET, PATCH | `me/` | Вошедший | Профиль текущего пользователя |
-| GET | `dictionary/` | Публичный | Города, категории, языки, форматы |
-| GET | `courses/` | Публичный | Поиск и фильтры программ с подходящим потоком |
-| GET | `courses/{id}/` | Публичный | Программа, опубликованный центр, потоки, программа обучения |
-| GET | `cohorts/{id}/` | Публичный | Расписание, места, итоговая цена и взнос |
-| GET | `centers/`, `centers/{id}/` | Публичный | Подтверждённые центры |
-| GET | `courses/{id}/reviews/` | Публичный | Только опубликованные отзывы |
-| POST | `applications/` | А | Подать заявку и получить резерв/статус |
-| GET | `me/applications/`, `me/applications/{id}/` | А | Только свои заявки |
-| POST | `applications/{id}/cancel/` | А, владелец | Отменить заявку с проверкой финансового состояния |
-| POST | `applications/{id}/payments/` | А, владелец | Начать/переиспользовать checkout; не изменяет платёж на успешный |
-| GET | `payments/{id}/` | А, владелец | Состояние платежа и checkout URL, если он подготовлен |
-| POST | `payments/freedom-pay/callback/` | Провайдер | Проверенная подпись вместо браузерной сессии/CSRF |
-| POST | `applications/{id}/review/` | А, владелец | Один отзыв по принятой заявке |
-| GET | `trial-tests/`, `trial-tests/{id}/` | Публичный | Опубликованные пробные тесты |
-| POST | `trial-tests/{id}/registrations/` | А | Запись, защита от дубликата и переполнения |
-| GET | `me/trial-registrations/` | А | Свои записи |
-| POST | `trial-registrations/{id}/cancel/` | А, владелец | Отмена собственной записи |
-| GET, PATCH | `center/profile/` | Ц | Профиль собственного центра |
-| GET, POST | `center/courses/` | Ц | Свои программы / создание на модерацию |
-| GET, PATCH | `center/courses/{id}/` | Ц, владелец | Редактирование и повторная модерация программы |
-| POST | `center/courses/{id}/cohorts/` | Ц, владелец | Новый поток |
-| PATCH | `center/cohorts/{id}/` | Ц, владелец | Условия потока с проверкой уже занятых мест |
-| POST | `center/cohorts/{id}/open/`, `center/cohorts/{id}/close/` | Ц, владелец | Явное изменение набора |
-| GET, POST | `center/teachers/` | Ц | Преподаватели своего центра |
-| PATCH | `center/teachers/{id}/` | Ц, владелец | Редактирование преподавателя |
-| GET | `center/applications/` | Ц | Заявки только потоков своего центра |
-| POST | `center/applications/{id}/accept/`, `center/applications/{id}/reject/` | Ц, владелец | Атомарное решение по заявке |
-| GET | `center/students/` | Ц | Ученики по принятым заявкам собственного центра |
-| GET, POST | `center/trial-tests/` | Ц | Мероприятия своего центра |
-| PATCH | `center/trial-tests/{id}/` | Ц, владелец | Дата, место, условия с защитой зарегистрированных участников |
-| GET | `notifications/` | Вошедший | Только свои уведомления |
-| POST | `notifications/{id}/read/` | Вошедший, владелец | Отметить прочитанным |
-| GET | `admin/centers/`, `admin/courses/`, `admin/reviews/` | М | Очереди проверки с фильтром статуса |
-| POST | `admin/{centers,courses,reviews}/{id}/approve/` | М | Одобрить через сервис владельца сущности |
-| POST | `admin/{centers,courses,reviews}/{id}/reject/` | М | Отклонить с причиной и аудитом |
-| GET | `admin/users/` | М | Пользователи с допустимыми для оператора полями |
-| POST | `admin/users/{id}/block/`, `admin/users/{id}/unblock/` | М | Изменить доступ с аудитом |
-| GET | `admin/payments/` | М | Финансовые статусы и проблемные операции |
-| POST | `admin/payments/{id}/reconcile/` | М | Запросить безопасную сверку с провайдером |
-| POST | `admin/payments/{id}/refund/` | М | Только по согласованной политике и поддерживаемому gateway |
-| GET, POST | `admin/categories/` | М | Справочник направлений |
-| PATCH, DELETE | `admin/categories/{id}/` | М | Удалять только неиспользуемые категории |
-| GET | `admin/statistics/`, `admin/audit-logs/` | М | Статистика и история действий |
+## Курсы, посещаемость и заявки
 
-Путь в фигурных скобках с набором вариантов обозначает несколько отдельных роутов, а не один literal URL. Методы выплаты центру добавляются только после подтверждения фактической модели расчётов с провайдером; обычный административный PATCH статуса платежа не предусмотрен.
+| Метод | Маршрут | Назначение |
+| --- | --- | --- |
+| POST | `applications/` | Подаёт заявку на выбранный поток |
+| POST | `applications/{id}/cancel/` | Отменяет свою заявку при допустимом статусе |
+| POST | `applications/{id}/review/` | Создаёт отзыв по собственной принятой заявке |
+| POST | `center/courses/` | Создаёт курс и первый поток центра |
+| PATCH | `center/courses/{id}/` | Редактирует курс центра |
+| POST | `center/courses/{course_id}/cohorts/` | Создаёт поток своего курса |
+| PATCH | `center/cohorts/{id}/` | Редактирует собственный поток |
+| POST | `center/cohorts/{id}/{open,close}/` | Управляет набором в поток |
+| GET, POST | `center/cohorts/{id}/attendance/` | Открывает занятие или сохраняет отметки журнала |
+| POST | `center/teachers/` | Добавляет преподавателя центра |
+| PATCH | `center/teachers/{id}/` | Редактирует преподавателя центра |
+| POST | `center/applications/{id}/{accept,reject}/` | Принимает или отклоняет заявку своего центра |
+| POST | `center/applications/{id}/cash-payment/` | Записывает наличную оплату со значением `purpose` `booking` или `balance` |
+| POST | `applications/{id}/payments/` | Начинает или продолжает Stripe Checkout. Интерфейс передаёт `purpose`. |
+| POST | `applications/{id}/payment-status/` | Сверяет оплату заявки и возвращает её состояние |
 
-## Поиск курсов
-
-Пример:
-
-```http
-GET /api/v1/courses/?query=математика&city_id=1&format=online&language_id=1&max_price=15000.00&free_seats=true&sort=price_asc&page=1&page_size=20
-```
-
-Параметры: `query`, `city_id`, `category_id`, `center_id`, `format=offline|online|hybrid`, `language_id`, `max_price`, `discount_only`, `free_seats`, `sort=rating|price_asc|price_desc|start_date`, `page`, `page_size`. Frontend отображает подписи, но передаёт серверные ID справочников. Его текущие строковые `subject` и `language` преобразуются в API-адаптере.
+Например, тело `POST /api/v1/applications/` содержит контактные данные и идентификатор потока. Стоимость и размер брони вычисляет сервер.
 
 ```json
-{
-  "count": 1,
-  "next": null,
-  "previous": null,
-  "results": [{
-    "id": 2,
-    "title": "Математика без паники",
-    "center": {"id": 2, "name": "Келечек", "city": "Бишкек"},
-    "rating": "4.80",
-    "reviews_count": 18,
-    "display_cohort": {
-      "id": 22,
-      "name": "Онлайн-практикум",
-      "format": "online",
-      "language": {"id": 1, "name": "Русский"},
-      "start_date": "2026-12-01",
-      "price": "10000.00",
-      "price_period": "full_course",
-      "booking_fee": "0.00",
-      "currency": "KGS",
-      "free_places": 10
-    }
-  }]
-}
+{"cohort_id": 12, "name": "Айбек Тестов", "phone": "+996 555 000 000", "comment": ""}
 ```
 
-Все названия и значения в примерах демонстрационные. Каталог не является обещанием текущей цены: при записи сервер формирует snapshot и при изменении условий просит подтверждение новой суммы.
+Журнал принимает `date` в формате `YYYY-MM-DD`, `start_time` в формате `HH:MM` и `duration_minutes`. Поле `marks` содержит объекты с `application_id` и `status`. Статусы `attended` и `missed` задают отметку, `unmarked` снимает её.
 
-## Подача заявки
+## Пробные тесты
 
-```http
-POST /api/v1/applications/
-Content-Type: application/json
-X-CSRFToken: <token>
-Idempotency-Key: <UUID одной попытки пользователя>
+| Метод | Маршрут | Назначение |
+| --- | --- | --- |
+| POST | `center/trial-tests/` | Создаёт пробный тест, задаёт формат и цену |
+| POST | `trial-tests/{id}/registrations/` | Создаёт запись и при необходимости возвращает ссылку оплаты |
+| POST | `trial-registrations/{id}/checkout/` | Открывает Checkout для неоплаченной записи |
+| POST | `trial-registrations/{id}/payment-status/` | Сверяет статус оплаты теста |
+| POST | `trial-registrations/{id}/cancel/` | Отменяет собственную запись при допустимом статусе |
+| GET | `center/trial-tests/{id}/participants/` | Возвращает подтверждённых участников своего теста |
+| PATCH | `center/trial-tests/{id}/result-format/` | Настраивает формат результата до публикации баллов |
+| POST | `center/trial-tests/{id}/participants/{registration_id}/outcome/` | Отмечает посещение или публикует результат |
+| GET, POST | `center/trial-tests/{id}/results-file/` | Скачивает шаблон XLSX или импортирует заполненный файл из поля `file` формы `multipart/form-data` |
+| GET | `me/trial-results/` | Возвращает опубликованные результаты и статусы своих записей |
 
-{
-  "cohort_id": 11,
-  "contact_name": "Демо-абитуриент",
-  "contact_phone": "+996555000000",
-  "comment": "Предпочитаю дневную группу",
-  "expected_pricing_version": "cohort-11-revision-4"
-}
-```
+Предметный тест принимает поле `score` при `outcome: publish`. Для общего теста запрос содержит `section_scores` с ключами `math`, `analogy`, `reading` и `grammar`. Поле `feedback` содержит рекомендации центра.
 
-`student_id`, статус, цена, взнос и роль не принимаются как доверенные значения клиента. При другой цене возвращается 409 `price_changed` с новым расчётом без создания платежа; пользователь подтверждает новые условия отдельным повтором с новым ключом действия.
+## Администрирование, карты и события Stripe
 
-Успех 201:
+| Метод | Маршрут | Назначение |
+| --- | --- | --- |
+| POST | `admin/switch-role/` | Меняет рабочий режим текущей сессии настроенного демо-администратора |
+| POST | `admin/{centers,courses,reviews}/{id}/{approve,reject}/` | Модерирует центр, курс или отзыв |
+| POST | `users/{id}/{block,unblock}/` | Блокирует или разблокирует пользователя |
+| POST | `admin/categories/` | Создаёт категорию курса |
+| DELETE | `admin/categories/{id}/` | Удаляет категорию при отсутствии связанных курсов |
+| GET | `admin/payments/` | Возвращает реестр платежей с параметрами `q`, `status`, `method`, `purpose`, `environment`, `page` |
+| GET | `billing/cards/` | Возвращает сохранённые карты текущего абитуриента |
+| POST | `billing/cards/setup/` | Открывает форму Stripe для добавления карты |
+| DELETE | `billing/cards/{id}/` | Удаляет карту текущего абитуриента |
+| POST | `payments/stripe/webhook/` | Принимает подписанное событие Stripe |
 
-```json
-{
-  "id": 42,
-  "status": "pending",
-  "cohort_id": 11,
-  "price_snapshot": "16200.00",
-  "fee_snapshot": "1000.00",
-  "currency": "KGS",
-  "payment_required": true,
-  "reservation": {
-    "state": "provisional",
-    "expires_at": "2026-11-10T10:15:00+06:00"
-  }
-}
-```
+## Ответы и ошибки
 
-Повтор того же Idempotency-Key с тем же запросом возвращает исходный результат; с другим содержимым — 409 `idempotency_conflict`. Даже с новым ключом уникальность student+cohort защищает от дубликата.
+Успешное создание обычно возвращает `201`, повтор уже существующей записи может вернуть `200`. Регистрация с подтверждением почты начинается ответом `202`. Ошибки API обычно содержат `error.message`, а ошибки валидации — также `error.fields`. Для изменяющих запросов применяются ограничения частоты.
 
-## Создание checkout
-
-```http
-POST /api/v1/applications/42/payments/
-X-CSRFToken: <token>
-Idempotency-Key: <UUID логической операции>
-```
-
-Ответ 202: `{"id":17,"status":"pending","checkout":{"state":"preparing","url":null}}`. После подготовки `GET /payments/17/` возвращает `checkout.state=ready` и URL хостед-формы, полученный от адаптера. API не разрешает произвольные redirect URL клиента; callback/return URL настраиваются сервером.
-
-При `payment.status=held` интерфейс показывает подтверждённый взнос в рамках согласованной модели, при `pending` — ожидание, при ошибке — понятное действие для повторной проверки. Checkout не вызывается для нулевого взноса. URL возврата из внешней формы не изменяет статус платежа.
-
-## Ошибки и конкурентные изменения
-
-```json
-{
-  "error": {
-    "code": "cohort_full",
-    "message": "В этом потоке больше нет свободных мест.",
-    "fields": {},
-    "request_id": "959d5092-512d-42df-a52a-4aa23a1f49bc"
-  }
-}
-```
-
-| HTTP | Коды и поведение |
-|---|---|
-| 400 | `validation_error`: ошибки конкретных полей |
-| 403 | `authentication_required`, `csrf_failed`, `permission_denied`, `user_blocked` |
-| 404 | `not_found`: отсутствующий или чужой закрытый объект |
-| 409 | `cohort_full`, `enrollment_closed`, `application_exists`, `price_changed`, `reservation_expired`, `payment_unresolved`, `idempotency_conflict`, `state_conflict` |
-| 429 | `rate_limited`: повторить после указанного `Retry-After` |
-| 503 | `service_unavailable`: временная недоступность зависимости; не изображать успешную запись |
-
-Повтор команды из интерфейса использует исходный ключ до установления результата. Ограничения частоты особенно нужны для login, регистрации, заявок, checkout и SMS; конкретные лимиты подбираются по эксплуатации.
-
-После изменения формы с известным `revision` backend может отклонять устаревшее редактирование центра через `If-Match`/409. Это предотвращает перезапись свежих данных второй вкладкой. Версионирование ответа и механизм проверки должны быть едиными для соответствующего ресурса.
+Код `403` означает отказ в доступе, включая проверку CSRF. Поиск ресурса, ограниченный владельцем, возвращает `404` при отсутствии записи в доступной выборке. Код `409` используется при конфликте бизнес-состояния, например при заполненном потоке или незавершённой онлайн-оплате.
