@@ -38,6 +38,10 @@ class Language(Lookup):
     class Meta: db_table = 'languages'
 
 
+class CatalogRevision(models.Model):
+    version = models.PositiveBigIntegerField(default=0)
+
+
 class UserManager(BaseUserManager):
     def create_user(self, email, password=None, **extra):
         if not email: raise ValueError('Укажите электронную почту.')

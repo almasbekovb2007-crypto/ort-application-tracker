@@ -1,0 +1,21 @@
+services:
+  web:
+    environment:
+      WEB_WORKERS: ${WEB_WORKERS:-8}
+      WEB_THREADS: ${WEB_THREADS:-2}
+      ALLOWED_HOSTS: ${BAGYT_HTTPS_HOSTS:-localhost,127.0.0.1,web}
+      CSRF_TRUSTED_ORIGINS: ${BAGYT_HTTPS_ORIGIN:-https://localhost:8443}
+      APP_BASE_URL: ${BAGYT_HTTPS_ORIGIN:-https://localhost:8443}
+      GOOGLE_REDIRECT_URI: ${BAGYT_HTTPS_GOOGLE_REDIRECT_URI:-}
+      TRUST_PROXY_HTTPS: "1"
+      COOKIE_SECURE: "1"
+  site:
+    ports:
+      - "${HTTPS_BIND:-127.0.0.1}:${HTTPS_PORT:-8443}:443"
+    environment:
+      BAGYT_HTTPS_ORIGIN: ${BAGYT_HTTPS_ORIGIN:-https://localhost:8443}
+      BAGYT_HSTS: ${BAGYT_HSTS:-}
+      NGINX_ENVSUBST_FILTER: "^BAGYT_(HTTPS_ORIGIN|HSTS)$"
+    volumes:
+      - ./infra/https.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ${BAGYT_TLS_DIR:-./.tls}:/etc/nginx/bagyt/tls:ro

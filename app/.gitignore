@@ -1,4 +1,5 @@
 .env
+.tls/
 *.sql
 *.dump
 backups/

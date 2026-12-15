@@ -1,5 +1,7 @@
 .env
+.tls
 .git
 backups
+test-results
 **/__pycache__
 **/node_modules

@@ -1,0 +1,17 @@
+server {
+    listen 80;
+    server_name _;
+    return 308 ${BAGYT_HTTPS_ORIGIN}$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name _;
+    ssl_certificate /etc/nginx/bagyt/tls/fullchain.pem;
+    ssl_certificate_key /etc/nginx/bagyt/tls/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:BAGYT_TLS:4m;
+    add_header Strict-Transport-Security "${BAGYT_HSTS}" always;
+    include /etc/nginx/bagyt/site-locations.conf;
+}

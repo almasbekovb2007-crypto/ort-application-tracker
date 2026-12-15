@@ -124,6 +124,11 @@ class PaymentLedgerSerializer(serializers.Serializer):
     page = serializers.IntegerField(min_value=1, required=False, default=1)
 
 
+class UserDirectorySerializer(serializers.Serializer):
+    q = serializers.CharField(max_length=150, allow_blank=True, default='')
+    page = serializers.IntegerField(min_value=1, default=1)
+
+
 class CourseSerializer(serializers.Serializer):
     title = serializers.CharField(max_length=200)
     description = serializers.CharField(max_length=3000)

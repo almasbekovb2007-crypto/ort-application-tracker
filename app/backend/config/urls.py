@@ -50,6 +50,7 @@ urlpatterns = [
     path('api/v1/admin/categories/', views.categories),
     path('api/v1/admin/categories/<int:pk>/', views.categories),
     path('api/v1/admin/payments/', views.admin_payments),
+    path('api/v1/admin/users/', views.admin_users),
     path('api/v1/notifications/<int:pk>/read/', views.notification_read),
     path('api/v1/notifications/read-all/', views.notifications_read_all),
     path('api/v1/favorites/', views.favorite_set),

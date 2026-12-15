@@ -1036,17 +1036,49 @@
       </div>` : ''}` : '<p class="muted">Платежи не найдены.</p>';
   }
   function adminUsersPage() {
-    const rows = db.users.map(account => `<tr>
+    return dashTitle('Пользователи', 'Управление доступом абитуриентов и представителей центров.')
+      + `<form id="admin-users-filter" class="panel results-query">
+          <input name="q" type="search" maxlength="150" aria-label="Поиск пользователей"
+            placeholder="Имя, почта или телефон" value="${escape(current.params.get('q'))}">
+          <button class="btn btn-green" type="submit">Найти</button>
+        </form>
+        <div id="admin-users-list" class="panel admin-users"><p role="status">Загружаем пользователей…</p></div>`;
+  }
+  function adminUsersQuery(query, page = 1) {
+    const params = new URLSearchParams();
+    if (query) params.set('q', query.trim());
+    if (page > 1) params.set('page', page);
+    return params.size ? '?' + params : '';
+  }
+  async function loadAdminUsers(panel) {
+    const query = current.params.get('q') || '';
+    const page = Number(current.params.get('page')) || 1;
+    let data;
+    try { data = await api('admin/users/' + adminUsersQuery(query, page)); }
+    catch (error) {
+      if (panel.isConnected) panel.innerHTML = `<p role="alert">${escape(error.message)}</p>${button('retry', 'Повторить')}`;
+      return;
+    }
+    if (!panel.isConnected) return;
+    const rows = data.users.map(account => `<tr>
       <td class="admin-user-name"><strong translate="no">${escape(account.name)}</strong></td>
       <td class="admin-user-contacts" translate="no">${[account.email, account.phone].filter(Boolean).map(escape).join('<br>')}</td>
       <td class="admin-user-role">${roleName(account.role || 'student')}</td>
       <td class="admin-user-status">${badge(account.blocked ? 'blocked' : 'approved', account.blocked ? 'Заблокирован' : 'Активен')}</td>
       <td class="admin-user-action">${account.role !== 'admin'
-        ? button('block-user', account.blocked ? 'Разблокировать' : 'Заблокировать', `data-id="${escape(account.id)}"`)
+        ? button('block-user', account.blocked ? 'Разблокировать' : 'Заблокировать',
+          `data-id="${escape(account.id)}" data-access="${account.blocked ? 'unblock' : 'block'}"`)
         : '—'}</td>
     </tr>`);
-    return dashTitle('Пользователи', 'Управление доступом абитуриентов и представителей центров.')
-      + `<div class="panel admin-users">${table(['Пользователь', 'Контакты', 'Роль', 'Доступ', 'Действия'], rows)}</div>`;
+    const pageLink = (label, number) =>
+      `<a class="btn btn-small btn-outline" href="#/dashboard/admin/users${escape(adminUsersQuery(query, number))}">${label}</a>`;
+    panel.innerHTML = `<p class="muted"><span>Найдено пользователей:</span> ${data.total}</p>
+      ${table(['Пользователь', 'Контакты', 'Роль', 'Доступ', 'Действия'], rows)}
+      ${data.pages > 1 ? `<div class="ledger-pages">
+        ${data.page > 1 ? pageLink('Назад', data.page - 1) : ''}
+        <span>${data.page} / ${data.pages}</span>
+        ${data.page < data.pages ? pageLink('Далее', data.page + 1) : ''}
+      </div>` : ''}`;
   }
   function adminDashboard(tab) {
     if (tab === 'payments') return dashboardShell('admin', tab, adminPaymentsPage());
@@ -1059,7 +1091,7 @@
     else if (tab === 'logs') body = dashTitle('Журнал действий', 'Последние 150 событий платформы.') + `<div class="panel">${table(['Время', 'Кто', 'Действие', 'Объект'], db.logs.map(l => `<tr><td>${date(l.date, { hour: '2-digit', minute: '2-digit' })}</td><td>${escape(l.actor)}</td><td>${escape(l.action)}</td><td>${escape(l.details)}</td></tr>`))}</div>`;
     else {
       const pending = db.centers.filter(c => c.status === 'pending').length + db.courses.filter(c => c.moderation === 'pending').length + db.reviews.filter(r => r.status === 'pending').length;
-      body = dashTitle('Платформа в цифрах', 'Актуальные данные платформы.') + stats([['Ожидает модерации', pending], ['Заявок на курсы', db.applications.length], ['Пользователей', db.users.length]]) + `<div class="panel"><h2>Что требует внимания</h2>${table(['Раздел', 'Ожидает', 'Перейти'], [['Центры', db.centers.filter(c => c.status === 'pending').length, 'centers'], ['Курсы', db.courses.filter(c => c.moderation === 'pending').length, 'courses'], ['Отзывы', db.reviews.filter(c => c.status === 'pending').length, 'reviews']].map(([label, count, link]) => `<tr><td>${label}</td><td>${count}</td><td><a class="text-link" href="#/dashboard/admin/${link}">Открыть ↗</a></td></tr>`))}</div><div class="panel"><h2>Заявки по последним 7 дням</h2><div class="chart" role="img" aria-label="Количество поданных заявок за последние семь дней">${Array.from({ length: 7 }, (_, i) => { const day = new Date(); day.setDate(day.getDate() - 6 + i); const key = day.toLocaleDateString('sv-SE', { timeZone: 'Asia/Bishkek' }); const count = db.applications.filter(a => a.created.slice(0, 10) === key).length; const max = Math.max(1, db.applications.length); return `<div><span>${count}</span><i style="height:${Math.max(3, count / max * 85)}px"></i><span>${day.getDate()}.${String(day.getMonth() + 1).padStart(2, '0')}</span></div>`; }).join('')}</div></div><p class="notice">Роли и принадлежность объектов проверяются сервером. Все действия сохраняются в журнале.</p>`;
+      body = dashTitle('Платформа в цифрах', 'Актуальные данные платформы.') + stats([['Ожидает модерации', pending], ['Заявок на курсы', db.applications.length], ['Пользователей', db.userCount ?? db.users.length]]) + `<div class="panel"><h2>Что требует внимания</h2>${table(['Раздел', 'Ожидает', 'Перейти'], [['Центры', db.centers.filter(c => c.status === 'pending').length, 'centers'], ['Курсы', db.courses.filter(c => c.moderation === 'pending').length, 'courses'], ['Отзывы', db.reviews.filter(c => c.status === 'pending').length, 'reviews']].map(([label, count, link]) => `<tr><td>${label}</td><td>${count}</td><td><a class="text-link" href="#/dashboard/admin/${link}">Открыть ↗</a></td></tr>`))}</div><div class="panel"><h2>Заявки по последним 7 дням</h2><div class="chart" role="img" aria-label="Количество поданных заявок за последние семь дней">${Array.from({ length: 7 }, (_, i) => { const day = new Date(); day.setDate(day.getDate() - 6 + i); const key = day.toLocaleDateString('sv-SE', { timeZone: 'Asia/Bishkek' }); const count = db.applications.filter(a => a.created.slice(0, 10) === key).length; const max = Math.max(1, db.applications.length); return `<div><span>${count}</span><i style="height:${Math.max(3, count / max * 85)}px"></i><span>${day.getDate()}.${String(day.getMonth() + 1).padStart(2, '0')}</span></div>`; }).join('')}</div></div><p class="notice">Роли и принадлежность объектов проверяются сервером. Все действия сохраняются в журнале.</p>`;
     }
     return dashboardShell('admin', tab, body);
   }
@@ -1170,6 +1202,8 @@
     if (attendance) loadAttendance(attendance);
     const ledger = $('#payment-ledger');
     if (ledger) loadAdminPayments(ledger);
+    const userList = $('#admin-users-list');
+    if (userList) loadAdminUsers(userList);
     updateTabbar(); watchBookBar(); scheduleTrialClock(); scheduleTrialResultRefresh();
     closeNavigation();
   }
@@ -1458,7 +1492,15 @@
         if(element.dataset.status==='rejected')reasonModal('Причина отклонения','moderate',id,`data-kind="${escape(kind)}"`);
         else {await mutate(`admin/${kind}/${id}/approve/`);toast('Одобрено. Пользователь получит уведомление.');}
       }
-      else if(action==='block-user') {const u=db.users.find(u=>u.id===Number(id));await mutate(`users/${id}/${u.blocked?'unblock':'block'}/`);toast('Доступ пользователя изменён.');}
+      else if (action === 'block-user') {
+        const panel = element.closest('#admin-users-list');
+        element.disabled = true;
+        try {
+          await api(`users/${Number(id)}/${element.dataset.access}/`, 'POST', {});
+          if (panel.isConnected) await loadAdminUsers(panel);
+          toast('Доступ пользователя изменён.');
+        } finally { element.disabled = false; }
+      }
       else if(action==='remove-category') {const name=db.categories[Number(element.dataset.index)];const d=await api('dictionary/');const c=d.categories.find(c=>c.name===name);if(!c)throw new Error('Категория не найдена.');await mutate(`admin/categories/${c.id}/`,'DELETE');toast('Категория удалена.');}
       else if(action==='demo')openModal(`<span class="eyebrow">О ПЛАТФОРМЕ</span><h2 id="modal-title">Багыт — твой путь к ОРТ</h2><p>Найди программу, сравни потоки, подай заявку и следи за решением центра. Данные аккаунта, заявки и отзывы сохраняются на платформе.</p><p class="notice">После принятия заявки бронь можно внести онлайн через Stripe или наличными в центре. Остаток курса оплачивается после начала занятий. Онлайн-оплата доступна после настройки Stripe.</p><p>Начальные центры и программы добавлены как примеры для знакомства с платформой. Новые программы и отзывы проходят модерацию.</p><div class="form-actions">${button('close-modal','Понятно','','btn-green')}</div>`);
     }catch(error){toast(error.message||'Не удалось выполнить действие.');}
@@ -1500,6 +1542,7 @@
     try{
       if(form.id==='hero-search'){location.hash=queryURL(values);return;}
       if (form.id === 'payment-ledger-filter') { navigate(paymentLedgerPath(values)); return; }
+      if (form.id === 'admin-users-filter') { navigate('/dashboard/admin/users' + adminUsersQuery(values.q)); return; }
       if(form.id==='filters-form'||form.id==='catalog-search'){clearTimeout(liveTimer);liveFilter();const panel=$('#filters-panel');if(panel?.classList.contains('open')){panel.classList.remove('open');$('.mobile-filters')?.setAttribute('aria-expanded','false');}if(form.id==='filters-form')$('.results-top')?.scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'start'});return;}
       if(form.id==='auth-form'){
         const callback=afterLogin;afterLogin=null;
@@ -1628,7 +1671,7 @@
   window.addEventListener('hashchange', async () => {
     if (!registrationIsOpen()) closeModal();
     const page = location.hash.split('?')[0];
-    const formPage = ['#/dashboard/center/students', '#/dashboard/admin/payments'].includes(page);
+    const formPage = ['#/dashboard/center/students', '#/dashboard/admin/payments', '#/dashboard/admin/users'].includes(page);
     const cached = !$('#modal').open && db.courses.length && !formPage;
     if (cached) { render(); scrollTo(0, 0); $('#main').focus({preventScroll:true}); }
     document.documentElement.classList.add('is-loading');

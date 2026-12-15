@@ -24,6 +24,8 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-ort_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_HOST: db
+      WEB_WORKERS: ${WEB_WORKERS:-2}
+      WEB_THREADS: ${WEB_THREADS:-1}
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Сначала выполните scripts/setup.ps1}
       ALLOWED_HOSTS: localhost,127.0.0.1,web
       CSRF_TRUSTED_ORIGINS: http://localhost:${APP_PORT:-8088},http://127.0.0.1:${APP_PORT:-8088}
@@ -63,7 +65,7 @@ services:
       dockerfile: infra/Dockerfile
     restart: unless-stopped
     ports:
-      - "127.0.0.1:${APP_PORT:-8088}:80"
+      - "${HTTP_BIND:-127.0.0.1}:${APP_PORT:-8088}:80"
     depends_on:
       web:
         condition: service_healthy

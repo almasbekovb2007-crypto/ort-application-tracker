@@ -2,14 +2,38 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Barrier
 from unittest import mock
-from django.db import close_old_connections, connections
+from django.db import close_old_connections, connection, connections, transaction
 from django.test import TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
-from core import billing
-from core.models import Application, Category, Center, City, Cohort, Course, Language, Payment, Role, Teacher, User
+from core import billing, selectors
+from core.models import Application, CatalogRevision, Category, Center, City, Cohort, Course, Language, Payment, Role, Teacher, User
 from core.services import decide_application, record_cash_payment
 from core.errors import Conflict
 from core.tests.test_billing import FakeStripe, TEST_KEYS
+
+
+class CatalogRevisionTests(TransactionTestCase):
+    def test_cached_public_courses_follow_committed_catalog_changes(self):
+        if connection.vendor != 'postgresql':
+            self.skipTest('PostgreSQL catalog triggers')
+        CatalogRevision.objects.get_or_create(pk=1)
+        selectors.public_course_descriptions.cache_clear()
+        self.addCleanup(selectors.public_course_descriptions.cache_clear)
+        owner = User.objects.create_user('catalog@test.local', full_name='Центр', role=Role.objects.create(name='center'))
+        center = Center.objects.create(owner=owner, city=City.objects.create(name='Бишкек'),
+                                       name='Центр', verification_status='approved')
+        course = Course.objects.create(center=center, category=Category.objects.create(name='Математика'),
+                                       title='Курс', moderation_status='approved')
+        self.assertEqual([course.pk], [item['id'] for item in selectors.course_descriptions(None, None, None)])
+        self.assertTrue(selectors.course_descriptions(None, None, None))
+        self.assertEqual(1, selectors.public_course_descriptions.cache_info().hits)
+        with transaction.atomic():
+            Course.objects.filter(pk=course.pk).update(moderation_status='pending')
+            self.assertEqual([], selectors.course_descriptions(None, None, None))
+            transaction.set_rollback(True)
+        self.assertTrue(selectors.course_descriptions(None, None, None))
+        Center.objects.filter(pk=center.pk).update(verification_status='rejected')
+        self.assertEqual([], selectors.course_descriptions(None, None, None))
 
 
 class LastSeatConcurrencyTests(TransactionTestCase):

@@ -44,6 +44,23 @@ class AppTests(TestCase):
     def submit(self, user=None): return self.as_user(user or self.student).post('/api/v1/applications/', self.data(), format='json')
     def accept(self, pk): return self.as_user(self.owner).post(f'/api/v1/center/applications/{pk}/accept/', {}, format='json')
 
+    def test_user_directory_is_paginated_and_restricted_to_admin_workspace(self):
+        User.objects.bulk_create([
+            User(email=f'paginated{i}@test.local', full_name='Дополнительный абитуриент',
+                 role=self.roles['student'], city=self.city)
+            for i in range(26)
+        ])
+        directory = '/api/v1/admin/users/'
+        for user in (self.student, self.owner):
+            self.assertEqual(self.as_user(user).get(directory).status_code, 403)
+        client = self.as_user(self.admin)
+        page = client.get(directory, {'page': 2, 'q': 'PAGINATED'}).json()
+        self.assertEqual((page['total'], page['page'], page['pages']), (26, 2, 2))
+        self.assertEqual([user['email'] for user in page['users']], ['paginated25@test.local'])
+        data = client.get('/api/v1/bootstrap/').json()['data']
+        self.assertEqual(data['userCount'], 31)
+        self.assertEqual([user['id'] for user in data['users']], [self.admin.pk])
+
     def test_registration_hashes_password_and_forbids_admin(self):
         data = {'name':'Новый Ученик','phone':'+996555111222','email':'new@test.local','password':PASSWORD,'password2':PASSWORD,'role':'student'}
         with self.settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):

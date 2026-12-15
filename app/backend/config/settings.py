@@ -55,6 +55,8 @@ CSRF_COOKIE_SECURE = SESSION_COOKIE_SECURE
 CSRF_TRUSTED_ORIGINS = os.getenv('CSRF_TRUSTED_ORIGINS', 'http://localhost:8088,http://127.0.0.1:8088').split(',')
 CSRF_FAILURE_VIEW = 'core.views.csrf_failure'
 SECURE_CONTENT_TYPE_NOSNIFF = True
+if os.getenv('TRUST_PROXY_HTTPS') == '1':
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 X_FRAME_OPTIONS = 'DENY'
 SESSION_COOKIE_AGE = 60 * 60 * 12
 # Sliding expiry: every request renews the 12-hour window of an active session.

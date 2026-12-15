@@ -35,7 +35,7 @@ from .errors import Conflict
 from .models import (Application, Category, Center, CenterPhoto, City, Cohort, Course, EmailCode, Language, Notification,
     Review, Role, StudentAvatar, Teacher, TrialRegistration, TrialTest, User)
 from .serializers import (ApplicationSerializer, CohortSerializer, ContactSerializer, CourseCheckoutSerializer, CourseSerializer,
-    EmailCodeSerializer, LessonAttendanceSerializer, LessonSelectionSerializer, LoginSerializer, PasswordResetSerializer, PaymentLedgerSerializer, ProfileSerializer, RegisterSerializer, ReviewSerializer, TeacherSerializer, TrialOutcomeSerializer, TrialResultFormatSerializer, TrialSerializer, validated)
+    EmailCodeSerializer, LessonAttendanceSerializer, LessonSelectionSerializer, LoginSerializer, PasswordResetSerializer, PaymentLedgerSerializer, ProfileSerializer, RegisterSerializer, ReviewSerializer, TeacherSerializer, TrialOutcomeSerializer, TrialResultFormatSerializer, TrialSerializer, UserDirectorySerializer, validated)
 
 
 class LoginThrottle(AnonRateThrottle): scope = 'login'
@@ -730,6 +730,13 @@ def admin_payments(request):
     services.require_role(request.user, 'admin')
     filters = validated(PaymentLedgerSerializer, request.query_params)
     return Response(selectors.payment_ledger(filters))
+
+
+@api_view(['GET'])
+def admin_users(request):
+    services.require_role(request.user, 'admin')
+    filters = validated(UserDirectorySerializer, request.query_params)
+    return Response(selectors.user_directory(filters['q'], filters['page']))
 
 
 @api_view(['GET'])
